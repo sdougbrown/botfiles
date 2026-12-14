@@ -28,8 +28,10 @@ botfiles install
 botfiles status
 botfiles check --target "$HOME"
 
-# Hand the same selection to mise.
-botfiles tools --harnesses claude --variant work > mise.toml
+# Hand the same selection to mise (ensure ~/.local/share/mise/shims or `mise activate` is on PATH).
+mkdir -p ~/.config/mise/conf.d
+botfiles tools --harnesses claude --variant work > ~/.config/mise/conf.d/botfiles.toml
+mise install
 ```
 
 `botfiles install --copy --target /tmp/disposable` builds a self-contained home
