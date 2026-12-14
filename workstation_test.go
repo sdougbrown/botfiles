@@ -97,7 +97,7 @@ func TestWorkstationAppliesInLinkMode(t *testing.T) {
 	if fields[0] != "exec:"+wantDir {
 		t.Errorf("BOTFILES_DIR = %q, want %q", fields[0], wantDir)
 	}
-	if fields[1] != mustEval(t, home) {
+	if mustEval(t, fields[1]) != mustEval(t, home) {
 		t.Errorf("BOTFILES_TARGET = %q, want %q", fields[1], mustEval(t, home))
 	}
 	if fields[2] != "claude" {
