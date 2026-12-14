@@ -163,3 +163,29 @@ func TestRenderComposeCopyModeIgnoresHostState(t *testing.T) {
 		t.Errorf("copy mode dropped the manifest source:\n%s", got)
 	}
 }
+
+func TestRenderComposeExpandsHomeInKeysAndValues(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "opencode.json")
+	if err := os.WriteFile(src, []byte(`{"permission":{"external_directory":{"{HOME}/.botfiles*":"allow"}},"prompt":"file:{HOME}/.pi/prompt.md"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := Compose{
+		Dest:       ".config/opencode/opencode.json",
+		Sources:    []string{src},
+		ExpandHome: true,
+	}
+	out, err := renderCompose(c, nil, ModeCopy, "/home/agent")
+	if err != nil {
+		t.Fatalf("renderCompose: %v", err)
+	}
+	got := string(out)
+	if strings.Contains(got, "{HOME}") {
+		t.Fatalf("unexpanded {HOME} remained:\n%s", got)
+	}
+	for _, want := range []string{`"/home/agent/.botfiles*": "allow"`, `"file:/home/agent/.pi/prompt.md"`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("output missing %s:\n%s", want, got)
+		}
+	}
+}

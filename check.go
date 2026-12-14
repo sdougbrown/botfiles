@@ -195,6 +195,12 @@ func checkTarget(home string, r *Resolved, add func(string, string, string, ...a
 		}
 	}
 	for _, dir := range r.SkillsDirs {
+		keep := map[string]bool{}
+		for _, link := range r.Links {
+			if link.Kind == KindSkill && link.SkillsDir == dir {
+				keep[filepath.Base(filepath.FromSlash(link.Dest))] = true
+			}
+		}
 		target := filepath.Join(home, filepath.FromSlash(dir))
 		if info, lerr := os.Lstat(target); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
 			add("error", dir, "managed skills directory is a symlink; replace it with a real directory so botfiles can manage per-skill links")
@@ -203,17 +209,13 @@ func checkTarget(home string, r *Resolved, add func(string, string, string, ...a
 		entries, err := os.ReadDir(target)
 		if err != nil {
 			if os.IsNotExist(err) {
-				add("warning", dir, "managed skills directory is missing")
+				if len(keep) > 0 {
+					add("warning", dir, "managed skills directory is missing")
+				}
 				continue
 			}
 			add("error", dir, "%v", err)
 			continue
-		}
-		keep := map[string]bool{}
-		for _, link := range r.Links {
-			if link.Kind == KindSkill && link.SkillsDir == dir {
-				keep[filepath.Base(filepath.FromSlash(link.Dest))] = true
-			}
 		}
 		orphans := []string{}
 		skillsRoot := filepath.Join(r.Manifest.root, "skills")

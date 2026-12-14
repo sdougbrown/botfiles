@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/pelletier/go-toml/v2"
@@ -80,7 +81,7 @@ func renderMerged(layers [][]byte, unionPaths []string, format composeFormat, ex
 		if strings.TrimSpace(targetHome) == "" {
 			return nil, errors.New("expand_home needs a target home to substitute")
 		}
-		expandHomeToken(merged, targetHome)
+		merged = expandHomeToken(merged, targetHome).(map[string]any)
 	}
 	return encodeDoc(merged, format)
 }
@@ -225,15 +226,30 @@ func canonicalTOMLKey(v any) string {
 	return fmt.Sprintf("%T:%#v", v, v)
 }
 
-// expandHomeToken replaces the literal {HOME} token in every string value of a
-// decoded document, recursing through objects and arrays.
+// expandHomeToken replaces the literal {HOME} token in every object key and
+// string value of a decoded document, recursing through objects and arrays.
+// Keys without {HOME} are placed before keys that contain {HOME} so a template
+// key overrides an already-expanded key deterministically.
 func expandHomeToken(v any, home string) any {
 	switch doc := v.(type) {
 	case map[string]any:
-		for k, item := range doc {
-			doc[k] = expandHomeToken(item, home)
+		keys := make([]string, 0, len(doc))
+		for k := range doc {
+			keys = append(keys, k)
 		}
-		return doc
+		sort.Slice(keys, func(i, j int) bool {
+			hi := strings.Contains(keys[i], HomeToken)
+			hj := strings.Contains(keys[j], HomeToken)
+			if hi != hj {
+				return !hi
+			}
+			return keys[i] < keys[j]
+		})
+		out := make(map[string]any, len(doc))
+		for _, k := range keys {
+			out[strings.ReplaceAll(k, HomeToken, home)] = expandHomeToken(doc[k], home)
+		}
+		return out
 	case []any:
 		for i, item := range doc {
 			doc[i] = expandHomeToken(item, home)
