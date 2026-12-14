@@ -355,14 +355,33 @@ func runCheck(args []string, stdout io.Writer) error {
 		SkillSetsOverride: skillSets.list(),
 		TargetHome:        target,
 	}
-	// Validate the saved workstation selection too, unless the caller is
-	// checking some other, unrelated target home.
+	// Validate the saved workstation selection too, and inherit omitted
+	// selectors when checking the saved target home so `botfiles check --target $HOME`
+	// checks what was actually installed.
+	var st *botfiles.State
 	if stateFile != "" || target == "" {
-		st, err := botfiles.LoadState(stateFile)
+		loaded, err := botfiles.LoadState(stateFile)
 		if err != nil {
 			return fmt.Errorf("check: %w", err)
 		}
+		st = loaded
 		opts.State = st
+	} else if loaded, err := botfiles.LoadState(""); err == nil && loaded != nil && loaded.TargetHome != "" {
+		if absTarget, aerr := filepath.Abs(target); aerr == nil && filepath.Clean(absTarget) == filepath.Clean(loaded.TargetHome) {
+			st = loaded
+			opts.State = st
+		}
+	}
+	if target != "" && st != nil {
+		if len(opts.Harnesses) == 0 && len(st.Harnesses) > 0 {
+			opts.Harnesses = append([]string(nil), st.Harnesses...)
+		}
+		if opts.Variant == "" && len(opts.Variants) == 0 && len(st.Variants) > 0 {
+			opts.Variants = append([]string(nil), st.Variants...)
+		}
+		if len(opts.SkillSetsOverride) == 0 && len(st.SkillSets) > 0 {
+			opts.SkillSetsOverride = append([]string(nil), st.SkillSets...)
+		}
 	}
 	findings := botfiles.Check(m, opts)
 	errorCount := 0

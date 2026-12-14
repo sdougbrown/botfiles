@@ -286,6 +286,21 @@ func TestCLICheckCleanAndBroken(t *testing.T) {
 		t.Errorf("check stdout = %q", stdout)
 	}
 
+	// Checking with --target and --state-file inherits saved harnesses/variants.
+	stateFile := filepath.Join(t.TempDir(), "state.json")
+	home2 := t.TempDir()
+	if _, _, err := runCLI(t, "install", "--source", root, "--harnesses", "poo", "--variant", "work",
+		"--target", home2, "--state-file", stateFile); err != nil {
+		t.Fatalf("install variant: %v", err)
+	}
+	stdout, _, err = runCLI(t, "check", "--source", root, "--target", home2, "--state-file", stateFile)
+	if err != nil {
+		t.Fatalf("check with saved state: %v", err)
+	}
+	if !strings.Contains(stdout, "consistent") {
+		t.Errorf("check with saved state stdout = %q", stdout)
+	}
+
 	if err := os.WriteFile(filepath.Join(root, "botfiles.toml"),
 		[]byte(strings.Replace(cliManifest, `core = ["core"]`, `core = ["core", "ghost"]`, 1)), 0o600); err != nil {
 		t.Fatal(err)
