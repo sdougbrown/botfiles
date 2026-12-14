@@ -104,7 +104,7 @@ func TestCLIInstallLinkThenStatus(t *testing.T) {
 	if err != nil {
 		t.Fatalf("status: %v", err)
 	}
-	for _, want := range []string{"poo, claude", "variant:    work", "skill sets: core", "mode:       link"} {
+	for _, want := range []string{"poo, claude", "variants:   work", "skill sets: core", "mode:       link"} {
 		if !strings.Contains(status, want) {
 			t.Errorf("status missing %q:\n%s", want, status)
 		}
@@ -337,7 +337,7 @@ func TestCLIInstallPerFlagStateOverride(t *testing.T) {
 	if err != nil {
 		t.Fatalf("status: %v", err)
 	}
-	for _, want := range []string{"harnesses:  poo", "variant:    work", "skill sets: core"} {
+	for _, want := range []string{"harnesses:  poo", "variants:   work", "skill sets: core"} {
 		if !strings.Contains(status, want) {
 			t.Errorf("status missing %q:\n%s", want, status)
 		}

@@ -6,6 +6,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"sort"
@@ -48,11 +49,24 @@ func ParseMode(s string) (Mode, error) {
 
 // ApplyOptions tunes one Apply call.
 type ApplyOptions struct {
-	// DryRun reports what would happen without touching the target home.
+	// DryRun reports what would happen without touching the target home. In
+	// link mode a dry run logs post_install scripts but never runs them.
 	DryRun bool
+	// SkipHooks suppresses the link-mode post_install scripts, for tests and
+	// for a CLI --no-hooks run.
+	SkipHooks bool
 	// Logf, when set, receives one line per action. It is for CLI narration;
 	// the library returns the same facts in Result.
 	Logf func(format string, args ...any)
+	// HomeDir, when set, is the path substituted for {HOME} when a compose
+	// entry enables expand_home. Empty defaults to the Apply target directory.
+	// Callers staging a disposable home on a host for a container (such as
+	// Paddock) set HomeDir to the guest's $HOME.
+	HomeDir string
+	// Stdout and Stderr receive a post_install script's output. Nil means
+	// os.Stdout and os.Stderr.
+	Stdout io.Writer
+	Stderr io.Writer
 }
 
 // Result summarizes what Apply did (or would do, for a dry run).
@@ -66,6 +80,15 @@ type Result struct {
 	Pruned []string
 	// Skipped names actions that were already up to date.
 	Skipped []string
+	// Hooks are the post_install scripts that ran (or would run, for a dry
+	// run), as botfiles-root-relative paths.
+	Hooks []string
+	// SkippedHarnesses are the harness layers a link-mode only_if_exists gate
+	// dropped, in selection order.
+	SkippedHarnesses []string
+	// SkippedHooks are the post_install scripts a dry run or SkipHooks left
+	// alone.
+	SkippedHooks int
 }
 
 func (r *Result) logf(opts ApplyOptions, format string, args ...any) {
@@ -74,7 +97,9 @@ func (r *Result) logf(opts ApplyOptions, format string, args ...any) {
 	}
 }
 
-// Apply installs the resolved plan into targetHome.
+// Apply installs the resolved plan into targetHome. Link mode additionally
+// applies [workstation] entries and runs post_install hooks; copy mode ignores
+// both so a disposable home stays portable and hook-free.
 func (r *Resolved) Apply(targetHome string, mode Mode, opts ApplyOptions) (*Result, error) {
 	if r == nil || r.Manifest == nil {
 		return nil, errors.New("botfiles: nil resolved plan")
@@ -92,16 +117,24 @@ func (r *Resolved) Apply(targetHome string, mode Mode, opts ApplyOptions) (*Resu
 		}
 	}
 
-	res := &Result{Mode: mode}
+	if mode != ModeLink && mode != ModeCopy {
+		return nil, fmt.Errorf("botfiles: unknown mode %v", mode)
+	}
 
-	for _, link := range r.Links {
+	res := &Result{Mode: mode}
+	plan, err := r.plan(home, mode, opts, res)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, link := range plan.Links {
 		dest := filepath.Join(home, filepath.FromSlash(link.Dest))
 		if err := r.applyLink(home, dest, link, mode, opts, res); err != nil {
 			return nil, err
 		}
 	}
 
-	for _, c := range r.Composed {
+	for _, c := range plan.Composed {
 		dest := filepath.Join(home, filepath.FromSlash(c.Dest))
 		var existing []byte
 		if mode == ModeLink && c.PreserveExisting {
@@ -114,7 +147,11 @@ func (r *Resolved) Apply(targetHome string, mode Mode, opts ApplyOptions) (*Resu
 				return nil, fmt.Errorf("compose %s: read existing %s: %w", c.Dest, dest, err)
 			}
 		}
-		data, err := renderCompose(c, existing, mode)
+		homeForExpand := home
+		if opts.HomeDir != "" {
+			homeForExpand = opts.HomeDir
+		}
+		data, err := renderCompose(c, existing, mode, homeForExpand)
 		if err != nil {
 			return nil, err
 		}
@@ -139,12 +176,15 @@ func (r *Resolved) Apply(targetHome string, mode Mode, opts ApplyOptions) (*Resu
 	}
 
 	if mode == ModeLink {
-		for _, dir := range r.SkillsDirs {
-			pruned, err := r.pruneSkills(home, dir, opts, res)
+		for _, dir := range plan.SkillsDirs {
+			pruned, err := r.pruneSkills(home, dir, plan, opts, res)
 			if err != nil {
 				return nil, err
 			}
 			res.Pruned = append(res.Pruned, pruned...)
+		}
+		if err := r.runPostInstall(plan, home, opts, res); err != nil {
+			return nil, err
 		}
 	}
 
@@ -152,7 +192,216 @@ func (r *Resolved) Apply(targetHome string, mode Mode, opts ApplyOptions) (*Resu
 	sort.Strings(res.Composed)
 	sort.Strings(res.Pruned)
 	sort.Strings(res.Skipped)
+	sort.Strings(res.Hooks)
 	return res, nil
+}
+
+// Plan is a resolved plan as it applies to one target home in one mode. It is
+// what Apply walks, and what Check verifies, so both see the same
+// only_if_exists decisions.
+type Plan struct {
+	Mode     Mode
+	Links    []Link
+	Composed []Compose
+	// SkillsDirs are the managed skills directories that survive gating.
+	SkillsDirs []string
+	// SkippedHarnesses are the link-mode only_if_exists gates that were closed,
+	// in selection order.
+	SkippedHarnesses []string
+	// PostInstall are the [workstation] hooks a link-mode apply runs.
+	PostInstall []string
+
+	// keepSkills is the per-skills-dir skill-name set the pruner must preserve.
+	keepSkills map[string]map[string]bool
+}
+
+// Plan returns the view of the resolved plan that applies to targetHome in
+// mode. In link mode, a harness whose only_if_exists path is absent is dropped
+// from every list, and [workstation] entries are added. Copy mode keeps every
+// harness and adds nothing workstation-specific, so a disposable home stays
+// portable and hook-free.
+func (r *Resolved) Plan(targetHome string, mode Mode) (*Plan, error) {
+	if r == nil || r.Manifest == nil {
+		return nil, errors.New("botfiles: nil resolved plan")
+	}
+	if mode != ModeLink && mode != ModeCopy {
+		return nil, fmt.Errorf("botfiles: unknown mode %v", mode)
+	}
+	home, err := filepath.Abs(targetHome)
+	if err != nil {
+		return nil, fmt.Errorf("botfiles: resolve target home %q: %w", targetHome, err)
+	}
+	p := &Plan{Mode: mode, keepSkills: map[string]map[string]bool{}}
+
+	if mode == ModeCopy {
+		p.Links = r.Links
+		p.Composed = r.Composed
+		p.SkillsDirs = r.SkillsDirs
+		return p, nil
+	}
+
+	skipped := map[string]bool{}
+	for _, name := range r.Select.Harnesses {
+		label := "harnesses." + name
+		gate := r.gates[label]
+		if gate == "" {
+			continue
+		}
+		if err := validateDestPath(gate); err != nil {
+			skipped[label] = true
+			p.SkippedHarnesses = append(p.SkippedHarnesses, name)
+			continue
+		}
+		if _, lerr := os.Lstat(filepath.Join(home, filepath.FromSlash(gate))); lerr != nil {
+			skipped[label] = true
+			p.SkippedHarnesses = append(p.SkippedHarnesses, name)
+		}
+	}
+	var skip func(string) bool
+	if len(skipped) > 0 {
+		skip = func(label string) bool { return skipped[label] }
+	}
+
+	for _, link := range r.Links {
+		if kept, ok := link.without(skip); ok {
+			p.Links = append(p.Links, kept)
+		}
+	}
+	for _, c := range r.Composed {
+		if kept, ok := c.without(skip); ok {
+			p.Composed = append(p.Composed, kept)
+		}
+	}
+	for _, dir := range r.SkillsDirs {
+		alive := false
+		for _, label := range r.skillsDirLayers[dir] {
+			if !skipped[label] {
+				alive = true
+				break
+			}
+		}
+		if alive {
+			p.SkillsDirs = append(p.SkillsDirs, dir)
+		}
+	}
+	for _, link := range p.Links {
+		if link.Kind != KindSkill {
+			continue
+		}
+		if p.keepSkills[link.SkillsDir] == nil {
+			p.keepSkills[link.SkillsDir] = map[string]bool{}
+		}
+		p.keepSkills[link.SkillsDir][path.Base(link.Dest)] = true
+	}
+
+	w, err := r.Manifest.resolveWorkstation()
+	if err != nil {
+		return nil, err
+	}
+	if err := checkWorkstationConflicts(r, w); err != nil {
+		return nil, err
+	}
+	if w != nil {
+		p.Links = append(p.Links, w.Links...)
+		p.Composed = append(p.Composed, w.Composed...)
+		p.PostInstall = w.PostInstall
+	}
+	return p, nil
+}
+
+// plan converts a Plan view into the apply-time bookkeeping plus one log line
+// per skipped harness.
+func (r *Resolved) plan(home string, mode Mode, opts ApplyOptions, res *Result) (*Plan, error) {
+	view, err := r.Plan(home, mode)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range view.SkippedHarnesses {
+		res.SkippedHarnesses = append(res.SkippedHarnesses, name)
+		gate := r.gates["harnesses."+name]
+		res.logf(opts, "skip harnesses.%s: %s is absent in the target home", name, gate)
+	}
+	return view, nil
+}
+
+// runPostInstall executes the [workstation] post_install scripts in order. A
+// dry run and SkipHooks log the scripts without running them.
+func (r *Resolved) runPostInstall(p *Plan, home string, opts ApplyOptions, res *Result) error {
+	if len(p.PostInstall) == 0 {
+		return nil
+	}
+	root := r.Manifest.root
+	for _, script := range p.PostInstall {
+		rel := relSlash(root, script)
+		if opts.DryRun {
+			res.SkippedHooks++
+			res.logf(opts, "would run %s", rel)
+			continue
+		}
+		if opts.SkipHooks {
+			res.SkippedHooks++
+			res.logf(opts, "skip hook %s (--no-hooks)", rel)
+			continue
+		}
+		if err := r.runHook(script, home, opts); err != nil {
+			return err
+		}
+		res.Hooks = append(res.Hooks, rel)
+		res.logf(opts, "run %s", rel)
+	}
+	return nil
+}
+
+// runHook invokes one post_install script with the botfiles environment.
+func (r *Resolved) runHook(script, home string, opts ApplyOptions) error {
+	info, err := os.Lstat(script)
+	if err != nil {
+		return fmt.Errorf("post_install %s: %w", filepath.Base(script), err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("post_install %s: not a regular file", filepath.Base(script))
+	}
+	executable := info.Mode().Perm()&0o100 != 0
+	shSuffixed := strings.HasSuffix(strings.ToLower(script), ".sh")
+	if !executable && !shSuffixed {
+		return fmt.Errorf("post_install %s is not executable; chmod +x it or name it *.sh", filepath.Base(script))
+	}
+
+	var cmd *exec.Cmd
+	if executable {
+		cmd = exec.Command(script)
+	} else {
+		cmd = exec.Command("/bin/sh", script)
+	}
+	cmd.Dir = home
+	cmd.Env = append(os.Environ(),
+		"BOTFILES_DIR="+r.Manifest.root,
+		"BOTFILES_TARGET="+home,
+		"BOTFILES_HARNESSES="+strings.Join(r.Select.Harnesses, ","),
+		"BOTFILES_VARIANTS="+strings.Join(r.Select.Variants, ","),
+		"BOTFILES_MODE=link",
+	)
+	stdout, stderr := opts.Stdout, opts.Stderr
+	if stdout == nil {
+		stdout = os.Stdout
+	}
+	if stderr == nil {
+		stderr = os.Stderr
+	}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("post_install %s: %w", filepath.Base(script), err)
+	}
+	return nil
+}
+
+// relSlash names an absolute path relative to root, with slashes.
+func relSlash(root, abs string) string {
+	if rel, err := filepath.Rel(root, abs); err == nil {
+		return filepath.ToSlash(rel)
+	}
+	return filepath.ToSlash(abs)
 }
 
 func (r *Resolved) applyLink(home, dest string, link Link, mode Mode, opts ApplyOptions, res *Result) error {
@@ -218,7 +467,7 @@ func (r *Resolved) applyLink(home, dest string, link Link, mode Mode, opts Apply
 // pruneSkills removes orphan symlinks inside one managed skills directory. Only
 // symlinks whose resolved target lies inside <root>/skills are candidates, so
 // regular files, directories, and links elsewhere are never touched.
-func (r *Resolved) pruneSkills(home, skillsDir string, opts ApplyOptions, res *Result) ([]string, error) {
+func (r *Resolved) pruneSkills(home, skillsDir string, p *Plan, opts ApplyOptions, res *Result) ([]string, error) {
 	target := filepath.Join(home, filepath.FromSlash(skillsDir))
 	entries, err := os.ReadDir(target)
 	if err != nil {
@@ -227,12 +476,7 @@ func (r *Resolved) pruneSkills(home, skillsDir string, opts ApplyOptions, res *R
 		}
 		return nil, fmt.Errorf("prune %s: %w", skillsDir, err)
 	}
-	keep := map[string]bool{}
-	for _, link := range r.Links {
-		if link.Kind == KindSkill && link.SkillsDir == skillsDir {
-			keep[path.Base(link.Dest)] = true
-		}
-	}
+	keep := p.keepSkills[skillsDir]
 	skillsRoot := filepath.Join(r.Manifest.root, "skills")
 	pruned := []string{}
 	for _, entry := range entries {

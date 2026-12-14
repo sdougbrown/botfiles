@@ -73,7 +73,7 @@ func TestCheckReportsUnknownSavedState(t *testing.T) {
 		Version:   StateVersion,
 		Source:    m.Dir(),
 		Harnesses: []string{"ghost-harness"},
-		Variant:   "ghost-variant",
+		Variants:  []string{"ghost-variant"},
 		SkillSets: []string{"ghost-set"},
 	}
 	findings := Check(m, CheckOptions{State: st, Harnesses: []string{"poo"}})

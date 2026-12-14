@@ -1,9 +1,9 @@
 # botfiles
 
 Build an agent home from one manifest. `botfiles.toml` declares the files,
-directories, skill sets, harness configs, composed JSON, and `mise` tools that
-belong in `$HOME`; this CLI and Go library turn that manifest into real links on
-a workstation or a clean copy inside a disposable container.
+directories, skill sets, harness configs, composed JSON/TOML, and `mise` tools
+that belong in `$HOME`; this CLI and Go library turn that manifest into real
+links on a workstation or a clean copy inside a disposable container.
 
 Module: `github.com/sdougbrown/botfiles`. Dependencies: the Go standard library
 plus `github.com/pelletier/go-toml/v2`.
@@ -17,6 +17,9 @@ printf 'version = 1\n' > ~/.botfiles/botfiles.toml
 
 # Install on this workstation: symlinks into $HOME, remembers the selection.
 botfiles install --source ~/.botfiles --harnesses claude --variant work --link
+
+# Layer several variants, in order: later ones override earlier ones.
+botfiles install --source ~/.botfiles --harnesses claude --variants work,team --link
 
 # Rebuild the same selection later without repeating it.
 botfiles install
@@ -48,19 +51,21 @@ for a container: real files, `0700`/`0600`, no symlinks, no host state.
 |---|---|
 | `--source DIR` | botfiles directory (default: saved state, else `~/.botfiles`) |
 | `--harnesses a,b` | Harnesses to layer, in this order |
-| `--variant V` | Variant applied last |
+| `--variant V` | Single variant applied last (the v1 form) |
+| `--variants a,b` | Variants applied in this order, later ones winning |
 | `--skill-sets a,b` | Replace every layer's skill-set list with this one |
 | `--link` / `--copy` | Symlink into the target home (default) or copy into it |
 | `--target DIR` | Target home (default: `$HOME`) |
 | `--state-file FILE` | State file (default: `$XDG_STATE_HOME/botfiles/state.json`) |
 | `--dry-run` | Report actions without writing |
+| `--no-hooks` | Skip `[workstation]` `post_install` scripts |
 | `--quiet` | Suppress per-action output |
 
 In link mode a bare `botfiles install` reloads the saved selection; any flag you
 pass replaces the saved value for that field. Copy mode never reads or writes the
 state file.
 
-## `botfiles.toml` v1
+## `botfiles.toml`
 
 Unknown keys are rejected. `version = 1` is required.
 
@@ -89,6 +94,10 @@ skills_dir = ".claude/skills"
 skill_sets = ["core"]
 files = { "rules/AGENTS.md" = ".claude/CLAUDE.md" }
 
+[harnesses.gemini]
+only_if_exists = ".gemini"                    # link mode: skip when absent
+files = { "rules/AGENTS.md" = ".gemini/GEMINI.md" }
+
 [[harnesses.claude.compose]]
 dest = ".claude/settings.json"
 preserve_existing = true
@@ -99,6 +108,18 @@ union = ["permissions.additionalDirectories"]
 [variants.work]
 skill_sets_add = ["review"]
 files = { "assignments/work/roster.json" = ".config/avenor/roster.json" }
+
+# A TOML target renders just like a JSON one.
+[[variants.work.compose]]
+dest = ".config/pi/agent.toml"
+expand_home = true
+sources = ["harnesses/pi/agent.toml"]
+
+# Workstation-only entries: link mode applies them, copy mode ignores them.
+[workstation]
+files = { "host/gitconfig" = ".gitconfig" }
+dirs  = { "host/bin" = ".local/bin" }
+post_install = ["hooks/register-mcp.sh"]
 ```
 
 | Table | Fields |
@@ -107,13 +128,19 @@ files = { "assignments/work/roster.json" = ".config/avenor/roster.json" }
 | `[shared]` | `skills_dir`, `skill_sets`, `files`, `dirs`, `compose` |
 | `[harnesses.<name>]` | `tools`, `skills_dir`, `skill_sets`, `files`, `dirs`, `compose` |
 | `[variants.<name>]` | `tools`, `skill_sets_add`, `files`, `dirs`, `compose` |
-| `ComposeSpec` | `dest`, `preserve_existing`, `sources`, `local_overlay`, `union` |
+| `[workstation]` | `files`, `dirs`, `compose`, `post_install` (link mode only) |
+| `[harnesses.<name>]` also | `only_if_exists` |
+| `ComposeSpec` | `dest`, `preserve_existing`, `sources`, `local_overlay`, `union`, `format`, `expand_home` |
 
 ### Resolution rules
 
-- Layers apply `shared` → each selected harness in caller order → `variant`.
+- Layers apply `shared` → each selected harness in caller order → each selected
+  variant in caller order.
 - A duplicate destination inside one layer fails closed. A later layer overrides
-  an earlier destination and appends compose sources to an existing target.
+  an earlier destination, merges `tools` (later wins), and appends compose
+  sources to an existing target.
+- `variant` and `variants` are mutually exclusive. `--variant V` is the v1 form
+  of `--variants V`; duplicate or unknown variant names fail closed.
 - `--skill-sets` replaces the skill-set list of every layer, including the
   variant's `skill_sets_add`. It is how a task-scoped run narrows a home.
 - Sources must stay inside the botfiles root: relative, clean, and free of
@@ -121,15 +148,37 @@ files = { "assignments/work/roster.json" = ".config/avenor/roster.json" }
 - Destinations must be clean, `$HOME`-relative paths: no `..`, no leading `/`.
 - Unknown harnesses, variants, and skill sets fail closed, as do missing
   `skills/<name>` directories and `@set` reference cycles.
+- A compose target infers JSON or TOML from its extension unless `format` is
+  set; `format = "auto"` is the same as leaving it empty, and an unknown
+  extension fails closed. Layers that set `format` differently for one `dest`
+  fail closed.
 
 ### Link mode
 
 Symlinks files, directories, and skill directories into the target home.
-Composed JSON is always written as a real file, never a symlink: with
+Composed files are always written as real files, never symlinks: with
 `preserve_existing`, the current target is the lowest layer; then each `sources`
 entry in order; then `local_overlay` when present (a missing overlay is a clean
-skip). Objects deep-merge and arrays replace, except at dotted paths listed in
-`union`, where string arrays are unioned in order without duplicates.
+skip). Tables deep-merge and arrays replace, except at dotted paths listed in
+`union`, where arrays are unioned in order without duplicates. `expand_home =
+true` replaces the literal `{HOME}` token in every string value with the target
+home, in both modes, so one manifest renders `/home/user` on a workstation and
+`/home/agent` in a container.
+
+`[workstation]` entries and `post_install` scripts apply in link mode only: copy
+mode ignores them completely, so a disposable home stays portable and
+hook-free. A `post_install` script must live inside the botfiles root; it runs
+directly when the owner execute bit is set, else through `/bin/sh` when named
+`*.sh`. It runs after every link, skill, and composed file succeeds, with
+`BOTFILES_DIR`, `BOTFILES_TARGET`, `BOTFILES_HARNESSES`, `BOTFILES_VARIANTS`,
+and `BOTFILES_MODE=link` in its environment. A dry run and `--no-hooks` log the
+scripts without running them.
+
+`only_if_exists` gates a harness in link mode only: when the named `$HOME`-
+relative path is absent, that harness's files, dirs, skills, and compose
+contributions are skipped instead of creating a config directory for an app that
+is not installed. Copy mode ignores the gate, so a disposable profile gets
+exactly the harnesses it names.
 
 Inside each managed `skills_dir`, link mode prunes symlinks that point back into
 `<source>/skills/` and are no longer selected. It never removes regular files,
@@ -140,7 +189,8 @@ real directories, or symlinks pointing elsewhere.
 Ignores `preserve_existing`, `local_overlay`, and the workstation state file.
 Copies files, directories, and skills as real entries with `0700`/`0600`
 (keeping the owner execute bit), rejects symlinks inside copied trees, and
-writes composed JSON atomically with `0600`.
+writes composed files atomically with `0600`. It ignores `[workstation]` and
+`only_if_exists` entirely.
 
 ## Library use
 
@@ -148,10 +198,11 @@ writes composed JSON atomically with `0600`.
 m, err := botfiles.Load("/home/me/.botfiles")
 res, err := m.Resolve(botfiles.Select{
 	Harnesses:         []string{"claude", "poo"},
-	Variant:           "work",
+	Variants:          []string{"work", "team"},
 	SkillSetsOverride: []string{"review"},
 })
 result, err := res.Apply("/home/me", botfiles.ModeLink, botfiles.ApplyOptions{})
+plan, err := res.Plan("/home/me", botfiles.ModeLink) // gated: only_if_exists + workstation
 mise := res.MiseTOML() // deterministic [tools] TOML, nil when no tools
 ```
 

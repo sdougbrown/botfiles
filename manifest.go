@@ -3,8 +3,10 @@
 // shared by every harness (poo, claude, opencode, codex, pi, agy).
 //
 // A manifest is layered: [shared] first, then each selected harness in caller
-// order, then the selected variant. Later layers may override a destination or
-// append compose sources; duplicate destinations inside one layer fail closed.
+// order, then each selected variant in caller order. Later layers may override
+// a destination, merge tools, or append compose sources; duplicate destinations
+// inside one layer fail closed. An optional [workstation] table applies in link
+// mode only, so a disposable copy stays portable and hook-free.
 package botfiles
 
 import (
@@ -29,12 +31,13 @@ const ManifestVersion = 1
 
 // Manifest is a parsed botfiles.toml.
 type Manifest struct {
-	Version   int                  `toml:"version"`
-	Tools     map[string]string    `toml:"tools"`
-	Shared    Layer                `toml:"shared"`
-	SkillSets map[string]*SkillSet `toml:"skill_sets"`
-	Harnesses map[string]*Harness  `toml:"harnesses"`
-	Variants  map[string]*Variant  `toml:"variants"`
+	Version     int                  `toml:"version"`
+	Tools       map[string]string    `toml:"tools"`
+	Shared      Layer                `toml:"shared"`
+	SkillSets   map[string]*SkillSet `toml:"skill_sets"`
+	Harnesses   map[string]*Harness  `toml:"harnesses"`
+	Variants    map[string]*Variant  `toml:"variants"`
+	Workstation *Workstation         `toml:"workstation"`
 
 	dir  string // directory handed to Load, absolute
 	root string // directory with symlinks resolved; all sources live below it
@@ -53,6 +56,21 @@ type Layer struct {
 type Harness struct {
 	Layer
 	Tools map[string]string `toml:"tools"`
+	// OnlyIfExists, when set in link mode, makes the harness a no-op unless
+	// the target home already holds this home-relative path. Copy mode ignores
+	// it: a disposable home picks the harnesses it wants explicitly.
+	OnlyIfExists string `toml:"only_if_exists"`
+}
+
+// Workstation is the optional [workstation] table: entries that belong on a
+// real workstation only. It is applied in link mode and ignored completely in
+// copy mode, so a disposable home never receives host-specific files, configs,
+// or hook scripts.
+type Workstation struct {
+	Files       map[string]string `toml:"files"`
+	Dirs        map[string]string `toml:"dirs"`
+	Compose     []ComposeSpec     `toml:"compose"`
+	PostInstall []string          `toml:"post_install"`
 }
 
 // Variant is one [variants.<name>] table. Variants override files, dirs, tools,
@@ -65,13 +83,18 @@ type Variant struct {
 	Compose      []ComposeSpec     `toml:"compose"`
 }
 
-// ComposeSpec describes one JSON file assembled from ordered layers.
+// ComposeSpec describes one structured file assembled from ordered layers.
 type ComposeSpec struct {
 	Dest             string   `toml:"dest"`
 	PreserveExisting bool     `toml:"preserve_existing"`
 	Sources          []string `toml:"sources"`
 	LocalOverlay     string   `toml:"local_overlay"`
 	Union            []string `toml:"union"`
+	// Format is "json", "toml", or ""/"auto" to infer from Dest's extension.
+	Format string `toml:"format"`
+	// ExpandHome replaces the literal {HOME} token in every string value with
+	// the target home. Layers that set it are OR-ed together.
+	ExpandHome bool `toml:"expand_home"`
 }
 
 // SkillSet is one [skill_sets] entry. Exactly one of the three shapes is set:
@@ -245,6 +268,11 @@ func (m *Manifest) validate() error {
 		if err := h.Layer.validate("harnesses." + name); err != nil {
 			return err
 		}
+		if h.OnlyIfExists != "" {
+			if err := validateDestPath(h.OnlyIfExists); err != nil {
+				return fmt.Errorf("harnesses.%s: only_if_exists: %w", name, err)
+			}
+		}
 		for _, tool := range sortedKeys(h.Tools) {
 			if err := validateTool(tool, h.Tools[tool]); err != nil {
 				return err
@@ -261,6 +289,11 @@ func (m *Manifest) validate() error {
 			m.Variants[name] = v
 		}
 		if err := v.validate(name); err != nil {
+			return err
+		}
+	}
+	if m.Workstation != nil {
+		if err := m.Workstation.validate(); err != nil {
 			return err
 		}
 	}
@@ -292,50 +325,7 @@ func (l *Layer) validate(label string) error {
 			return fmt.Errorf("%s: skill_sets contains an empty name", label)
 		}
 	}
-	dests := map[string]string{}
-	addDest := func(dest, what string) error {
-		if prev, ok := dests[dest]; ok {
-			return fmt.Errorf("%s: duplicate destination %q (mapped by %s and %s)", label, dest, prev, what)
-		}
-		dests[dest] = what
-		return nil
-	}
-	for _, src := range sortedKeys(l.Files) {
-		dest := l.Files[src]
-		what := fmt.Sprintf("files[%q]", src)
-		if err := validateSourcePath(src); err != nil {
-			return fmt.Errorf("%s: %s: %w", label, what, err)
-		}
-		if err := validateDestPath(dest); err != nil {
-			return fmt.Errorf("%s: %s -> %q: %w", label, what, dest, err)
-		}
-		if err := addDest(dest, what); err != nil {
-			return err
-		}
-	}
-	for _, src := range sortedKeys(l.Dirs) {
-		dest := l.Dirs[src]
-		what := fmt.Sprintf("dirs[%q]", src)
-		if err := validateSourcePath(src); err != nil {
-			return fmt.Errorf("%s: %s: %w", label, what, err)
-		}
-		if err := validateDestPath(dest); err != nil {
-			return fmt.Errorf("%s: %s -> %q: %w", label, what, dest, err)
-		}
-		if err := addDest(dest, what); err != nil {
-			return err
-		}
-	}
-	for i, spec := range l.Compose {
-		what := fmt.Sprintf("compose[%d]", i)
-		if err := spec.validate(); err != nil {
-			return fmt.Errorf("%s: %s: %w", label, what, err)
-		}
-		if err := addDest(spec.Dest, what); err != nil {
-			return err
-		}
-	}
-	return nil
+	return validateEntries(label, l.Files, l.Dirs, l.Compose)
 }
 
 func (v *Variant) validate(name string) error {
@@ -350,6 +340,12 @@ func (v *Variant) validate(name string) error {
 			return err
 		}
 	}
+	return validateEntries(label, v.Files, v.Dirs, v.Compose)
+}
+
+// validateEntries checks one layer's file, dir, and compose mappings and
+// rejects a destination that two entries in the same layer claim.
+func validateEntries(label string, files, dirs map[string]string, compose []ComposeSpec) error {
 	dests := map[string]string{}
 	addDest := func(dest, what string) error {
 		if prev, ok := dests[dest]; ok {
@@ -358,8 +354,8 @@ func (v *Variant) validate(name string) error {
 		dests[dest] = what
 		return nil
 	}
-	for _, src := range sortedKeys(v.Files) {
-		dest := v.Files[src]
+	for _, src := range sortedKeys(files) {
+		dest := files[src]
 		what := fmt.Sprintf("files[%q]", src)
 		if err := validateSourcePath(src); err != nil {
 			return fmt.Errorf("%s: %s: %w", label, what, err)
@@ -371,8 +367,8 @@ func (v *Variant) validate(name string) error {
 			return err
 		}
 	}
-	for _, src := range sortedKeys(v.Dirs) {
-		dest := v.Dirs[src]
+	for _, src := range sortedKeys(dirs) {
+		dest := dirs[src]
 		what := fmt.Sprintf("dirs[%q]", src)
 		if err := validateSourcePath(src); err != nil {
 			return fmt.Errorf("%s: %s: %w", label, what, err)
@@ -384,7 +380,7 @@ func (v *Variant) validate(name string) error {
 			return err
 		}
 	}
-	for i, spec := range v.Compose {
+	for i, spec := range compose {
 		what := fmt.Sprintf("compose[%d]", i)
 		if err := spec.validate(); err != nil {
 			return fmt.Errorf("%s: %s: %w", label, what, err)
@@ -392,6 +388,25 @@ func (v *Variant) validate(name string) error {
 		if err := addDest(spec.Dest, what); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// validate checks the optional [workstation] table: same path rules as a layer,
+// plus post_install scripts that must be root-relative and stay inside the root.
+func (w *Workstation) validate() error {
+	if err := validateEntries("workstation", w.Files, w.Dirs, w.Compose); err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	for i, rel := range w.PostInstall {
+		if err := validateSourcePath(rel); err != nil {
+			return fmt.Errorf("workstation: post_install[%d]: %w", i, err)
+		}
+		if seen[rel] {
+			return fmt.Errorf("workstation: post_install lists %q more than once", rel)
+		}
+		seen[rel] = true
 	}
 	return nil
 }
@@ -457,6 +472,11 @@ func (c ComposeSpec) validate() error {
 		if _, err := splitDottedPath(u); err != nil {
 			return fmt.Errorf("union: %w", err)
 		}
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Format)) {
+	case "", "auto", "json", "toml":
+	default:
+		return fmt.Errorf("format: unknown value %q (want auto, json, or toml)", c.Format)
 	}
 	return nil
 }

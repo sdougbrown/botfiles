@@ -18,7 +18,7 @@ import (
 
 // version is the CLI version, overridable at build time with
 // -ldflags "-X main.version=1.2.3".
-var version = "0.1.0"
+var version = "0.2.0"
 
 const usage = `botfiles - install an agent home from botfiles.toml
 
@@ -104,12 +104,14 @@ type installFlags struct {
 	harnesses stringList
 	skillSets stringList
 	variant   string
+	variants  stringList
 	link      bool
 	copyMode  bool
 	target    string
 	stateFile string
 	dryRun    bool
 	quiet     bool
+	noHooks   bool
 	// provided records which flags the caller actually passed, so a bare run
 	// can fall back to saved state per field.
 	provided map[string]bool
@@ -123,13 +125,15 @@ func parseInstallFlags(args []string, stderr io.Writer) (*installFlags, error) {
 	fs.StringVar(&f.source, "source", "", "botfiles directory containing botfiles.toml")
 	fs.Var(&f.harnesses, "harnesses", "comma-separated harnesses, applied in this order")
 	fs.Var(&f.skillSets, "skill-sets", "comma-separated skill sets overriding every layer's list")
-	fs.StringVar(&f.variant, "variant", "", "variant to apply last")
+	fs.StringVar(&f.variant, "variant", "", "variant to apply last (v1 single-variant form)")
+	fs.Var(&f.variants, "variants", "comma-separated variants applied in this order")
 	fs.BoolVar(&f.link, "link", false, "symlink into the target home (workstation default)")
 	fs.BoolVar(&f.copyMode, "copy", false, "copy into the target home (disposable, stateless)")
 	fs.StringVar(&f.target, "target", "", "target home (default: $HOME)")
 	fs.StringVar(&f.stateFile, "state-file", "", "workstation state file (default: XDG state dir)")
 	fs.BoolVar(&f.dryRun, "dry-run", false, "report actions without writing")
 	fs.BoolVar(&f.quiet, "quiet", false, "suppress per-action output")
+	fs.BoolVar(&f.noHooks, "no-hooks", false, "skip [workstation] post_install scripts")
 	fs.Usage = func() {
 		fmt.Fprintf(stderr, "Usage: botfiles install [flags]\n\n")
 		fs.PrintDefaults()
@@ -144,6 +148,9 @@ func parseInstallFlags(args []string, stderr io.Writer) (*installFlags, error) {
 	fs.Visit(func(fl *flag.Flag) { f.provided[fl.Name] = true })
 	if f.link && f.copyMode {
 		return nil, exitf(2, "install: --link and --copy are mutually exclusive")
+	}
+	if f.given("variant") && f.given("variants") {
+		return nil, exitf(2, "install: --variant and --variants are mutually exclusive")
 	}
 	return f, nil
 }
@@ -202,14 +209,15 @@ func runInstall(args []string, stdout, stderr io.Writer) error {
 	sel := botfiles.Select{
 		Harnesses:         f.harnesses.list(),
 		Variant:           f.variant,
+		Variants:          f.variants.list(),
 		SkillSetsOverride: f.skillSets.list(),
 	}
 	if saved != nil {
 		if !f.given("harnesses") {
 			sel.Harnesses = append([]string(nil), saved.Harnesses...)
 		}
-		if !f.given("variant") {
-			sel.Variant = saved.Variant
+		if !f.given("variant") && !f.given("variants") {
+			sel.Variants = append([]string(nil), saved.Variants...)
 		}
 		if !f.given("skill-sets") {
 			sel.SkillSetsOverride = append([]string(nil), saved.SkillSets...)
@@ -225,7 +233,7 @@ func runInstall(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("install: %w", err)
 	}
 
-	opts := botfiles.ApplyOptions{DryRun: f.dryRun}
+	opts := botfiles.ApplyOptions{DryRun: f.dryRun, SkipHooks: f.noHooks}
 	if !f.quiet {
 		opts.Logf = func(format string, args ...any) {
 			fmt.Fprintf(stdout, format+"\n", args...)
@@ -241,7 +249,7 @@ func runInstall(args []string, stdout, stderr io.Writer) error {
 			Version:    botfiles.StateVersion,
 			Source:     m.Dir(),
 			Harnesses:  append([]string(nil), sel.Harnesses...),
-			Variant:    sel.Variant,
+			Variants:   append([]string(nil), resolved.Select.Variants...),
 			SkillSets:  append([]string(nil), sel.SkillSetsOverride...),
 			Mode:       mode.String(),
 			TargetHome: target,
@@ -254,11 +262,11 @@ func runInstall(args []string, stdout, stderr io.Writer) error {
 	}
 
 	if f.dryRun {
-		fmt.Fprintf(stdout, "dry run: %d link(s), %d composed file(s), %d pruned\n",
-			len(result.Links), len(result.Composed), len(result.Pruned))
+		fmt.Fprintf(stdout, "dry run: %d link(s), %d composed file(s), %d pruned, %d hook(s)\n",
+			len(result.Links), len(result.Composed), len(result.Pruned), result.SkippedHooks)
 	} else {
-		fmt.Fprintf(stdout, "installed %d link(s), %d composed file(s), pruned %d\n",
-			len(result.Links), len(result.Composed), len(result.Pruned))
+		fmt.Fprintf(stdout, "installed %d link(s), %d composed file(s), pruned %d, ran %d hook(s)\n",
+			len(result.Links), len(result.Composed), len(result.Pruned), len(result.Hooks))
 	}
 	return nil
 }
@@ -307,12 +315,13 @@ func runStatus(args []string, stdout io.Writer) error {
 
 func runCheck(args []string, stdout io.Writer) error {
 	var source, target, stateFile, variant string
-	var harnesses, skillSets stringList
+	var harnesses, skillSets, variants stringList
 	fs := flagSet("check", os.Stderr)
 	fs.StringVar(&source, "source", "", "botfiles directory containing botfiles.toml")
 	fs.StringVar(&target, "target", "", "target home to verify installed links in")
 	fs.StringVar(&stateFile, "state-file", "", "workstation state file to validate")
-	fs.StringVar(&variant, "variant", "", "variant to check")
+	fs.StringVar(&variant, "variant", "", "variant to check (v1 single-variant form)")
+	fs.Var(&variants, "variants", "comma-separated variants to check, in order")
 	fs.Var(&harnesses, "harnesses", "comma-separated harnesses to check (default: all)")
 	fs.Var(&skillSets, "skill-sets", "comma-separated skill sets overriding every layer's list")
 	fs.Usage = func() {
@@ -336,9 +345,13 @@ func runCheck(args []string, stdout io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("check: %w", err)
 	}
+	if len(variants.values) > 0 && variant != "" {
+		return exitf(2, "check: --variant and --variants are mutually exclusive")
+	}
 	opts := botfiles.CheckOptions{
 		Harnesses:         harnesses.list(),
 		Variant:           variant,
+		Variants:          variants.list(),
 		SkillSetsOverride: skillSets.list(),
 		TargetHome:        target,
 	}
@@ -370,10 +383,11 @@ func runCheck(args []string, stdout io.Writer) error {
 
 func runTools(args []string, stdout io.Writer) error {
 	var source, variant string
-	var harnesses stringList
+	var harnesses, variants stringList
 	fs := flagSet("tools", os.Stderr)
 	fs.StringVar(&source, "source", "", "botfiles directory containing botfiles.toml")
-	fs.StringVar(&variant, "variant", "", "variant whose tools to merge")
+	fs.StringVar(&variant, "variant", "", "variant whose tools to merge (v1 single-variant form)")
+	fs.Var(&variants, "variants", "comma-separated variants whose tools to merge, in order")
 	fs.Var(&harnesses, "harnesses", "comma-separated harnesses whose tools to merge")
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: botfiles tools [flags]\n\n")
@@ -384,6 +398,9 @@ func runTools(args []string, stdout io.Writer) error {
 	}
 	if fs.NArg() > 0 {
 		return exitf(2, "tools: unexpected argument %q", fs.Arg(0))
+	}
+	if len(variants.values) > 0 && variant != "" {
+		return exitf(2, "tools: --variant and --variants are mutually exclusive")
 	}
 	if source == "" {
 		var err error
@@ -396,7 +413,7 @@ func runTools(args []string, stdout io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("tools: %w", err)
 	}
-	resolved, err := m.Resolve(botfiles.Select{Harnesses: harnesses.list(), Variant: variant})
+	resolved, err := m.Resolve(botfiles.Select{Harnesses: harnesses.list(), Variant: variant, Variants: variants.list()})
 	if err != nil {
 		return fmt.Errorf("tools: %w", err)
 	}

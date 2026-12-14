@@ -24,11 +24,12 @@ func (f CheckFinding) String() string {
 
 // CheckOptions tunes a Check run.
 type CheckOptions struct {
-	// Harnesses, Variant, and SkillSetsOverride drive the resolution that is
-	// checked. When Harnesses is empty, every declared harness is checked in
-	// declared-name order.
+	// Harnesses, Variant, Variants, and SkillSetsOverride drive the resolution
+	// that is checked. When Harnesses is empty, every declared harness is
+	// checked in declared-name order.
 	Harnesses         []string
 	Variant           string
+	Variants          []string
 	SkillSetsOverride []string
 	// TargetHome, when set, adds installed-link and stale-skill findings.
 	TargetHome string
@@ -61,19 +62,37 @@ func Check(m *Manifest, opts CheckOptions) []CheckFinding {
 	if len(harnesses) == 0 {
 		harnesses = m.HarnessNames()
 	}
-	sel := Select{Harnesses: harnesses, Variant: opts.Variant, SkillSetsOverride: opts.SkillSetsOverride}
+	sel := Select{Harnesses: harnesses, Variant: opts.Variant, Variants: opts.Variants, SkillSetsOverride: opts.SkillSetsOverride}
 	r, err := m.Resolve(sel)
 	if err != nil {
 		add("error", "resolve", "%v", err)
 		return sortFindings(findings)
 	}
 
-	for _, link := range r.Links {
+	view := r
+	targetHome := ""
+	if opts.TargetHome != "" {
+		home, err := filepath.Abs(opts.TargetHome)
+		if err != nil {
+			add("error", "target", "%v", err)
+		} else {
+			// Verify the same gated view an install would land here.
+			filtered, ferr := r.Plan(home, ModeLink)
+			if ferr != nil {
+				add("error", "target", "%v", ferr)
+			} else {
+				view = &Resolved{Manifest: r.Manifest, Links: filtered.Links, Composed: filtered.Composed, SkillsDirs: filtered.SkillsDirs}
+				targetHome = home
+			}
+		}
+	}
+
+	for _, link := range view.Links {
 		if _, err := os.Stat(link.Source); err != nil {
 			add("error", link.Dest, "source %s: %v", link.Source, err)
 		}
 	}
-	for _, c := range r.Composed {
+	for _, c := range view.Composed {
 		for _, src := range c.Sources {
 			if err := requireRegularFile(src, "compose source"); err != nil {
 				add("error", c.Dest, "%v", err)
@@ -81,19 +100,14 @@ func Check(m *Manifest, opts CheckOptions) []CheckFinding {
 		}
 	}
 
-	if opts.TargetHome != "" {
-		home, err := filepath.Abs(opts.TargetHome)
-		if err != nil {
-			add("error", "target", "%v", err)
-		} else {
-			checkTarget(home, r, add)
-		}
+	if targetHome != "" {
+		checkTarget(targetHome, view, add)
 	}
 
 	if opts.State != nil {
-		if opts.State.Variant != "" {
-			if _, ok := m.Variants[opts.State.Variant]; !ok {
-				add("error", "state", "saved variant %q is not declared", opts.State.Variant)
+		for _, v := range opts.State.Variants {
+			if _, ok := m.Variants[v]; !ok {
+				add("error", "state", "saved variant %q is not declared", v)
 			}
 		}
 		for _, h := range opts.State.Harnesses {

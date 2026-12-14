@@ -10,19 +10,27 @@ import (
 )
 
 // StateVersion is the schema version written to the workstation state file.
-const StateVersion = 1
+// Version 2 replaced the single `variant` field with an ordered `variants`
+// list; a version 1 file that only holds `variant` still loads, and its value
+// is normalized into Variants.
+const StateVersion = 2
 
 // State is the persisted workstation selection. It is written by `botfiles
 // install` in link mode and read by a bare `botfiles install` and by
 // `botfiles status`. Copy mode never touches it.
 type State struct {
-	Version    int      `json:"version"`
-	Source     string   `json:"source"`
-	Harnesses  []string `json:"harnesses"`
-	Variant    string   `json:"variant,omitempty"`
+	Version   int      `json:"version"`
+	Source    string   `json:"source"`
+	Harnesses []string `json:"harnesses"`
+	// Variants are the selected variants, applied in this order.
+	Variants   []string `json:"variants,omitempty"`
 	SkillSets  []string `json:"skill_sets,omitempty"`
 	Mode       string   `json:"mode"`
 	TargetHome string   `json:"target_home,omitempty"`
+
+	// legacyVariant is the version 1 single-variant field. It is read for
+	// compatibility and never written.
+	legacyVariant string
 
 	path string
 }
@@ -65,18 +73,58 @@ func LoadState(path string) (*State, error) {
 	}
 	dec := json.NewDecoder(strings.NewReader(string(data)))
 	dec.DisallowUnknownFields()
-	var st State
-	if err := dec.Decode(&st); err != nil {
+	var wire stateWire
+	if err := dec.Decode(&wire); err != nil {
 		return nil, fmt.Errorf("parse state %s: %w", path, err)
 	}
-	if st.Version != StateVersion {
-		return nil, fmt.Errorf("state %s: unsupported version %d (want %d)", path, st.Version, StateVersion)
+	st := State{
+		Version:       wire.Version,
+		Source:        wire.Source,
+		Harnesses:     wire.Harnesses,
+		Variants:      wire.Variants,
+		SkillSets:     wire.SkillSets,
+		Mode:          wire.Mode,
+		TargetHome:    wire.TargetHome,
+		legacyVariant: wire.Variant,
+		path:          path,
 	}
-	st.path = path
-	if err := st.validate(); err != nil {
-		return nil, fmt.Errorf("state %s: %w", path, err)
+	if err := st.normalize(path); err != nil {
+		return nil, err
 	}
 	return &st, nil
+}
+
+// stateWire is the JSON shape of State. The version 1 `variant` field is read
+// here so a v1 file upgrades cleanly and a v2 file rejects the stale key.
+type stateWire struct {
+	Version    int      `json:"version"`
+	Source     string   `json:"source"`
+	Harnesses  []string `json:"harnesses"`
+	Variants   []string `json:"variants,omitempty"`
+	Variant    string   `json:"variant,omitempty"`
+	SkillSets  []string `json:"skill_sets,omitempty"`
+	Mode       string   `json:"mode"`
+	TargetHome string   `json:"target_home,omitempty"`
+}
+
+// normalize upgrades a decoded file to the current schema. A version 1 file may
+// still carry the single `variant` field; version 2 must not.
+func (s *State) normalize(path string) error {
+	if s.Version > StateVersion {
+		return fmt.Errorf("state %s: unsupported version %d (want %d)", path, s.Version, StateVersion)
+	}
+	if s.legacyVariant != "" {
+		if s.Version >= 2 {
+			return fmt.Errorf("state %s: version %d must use variants, not variant", path, s.Version)
+		}
+		s.Variants = []string{s.legacyVariant}
+		s.legacyVariant = ""
+	}
+	s.Version = StateVersion
+	if err := s.validate(); err != nil {
+		return fmt.Errorf("state %s: %w", path, err)
+	}
+	return nil
 }
 
 // SaveState writes the state file atomically with 0600, to the path it was
@@ -106,6 +154,12 @@ func SaveStateAt(path string, st *State) error {
 	if st.Version == 0 {
 		st.Version = StateVersion
 	}
+	if st.legacyVariant != "" {
+		if len(st.Variants) == 0 {
+			st.Variants = []string{st.legacyVariant}
+		}
+		st.legacyVariant = ""
+	}
 	if err := st.validate(); err != nil {
 		return err
 	}
@@ -133,6 +187,11 @@ func (s *State) validate() error {
 			return errors.New("harnesses contains an empty name")
 		}
 	}
+	for _, v := range s.Variants {
+		if strings.TrimSpace(v) == "" {
+			return errors.New("variants contains an empty name")
+		}
+	}
 	for _, ss := range s.SkillSets {
 		if strings.TrimSpace(ss) == "" {
 			return errors.New("skill_sets contains an empty name")
@@ -152,7 +211,7 @@ func (s *State) Summary() string {
 	fmt.Fprintf(&b, "source:     %s\n", s.Source)
 	fmt.Fprintf(&b, "mode:       %s\n", orDash(s.Mode))
 	fmt.Fprintf(&b, "harnesses:  %s\n", orDash(strings.Join(s.Harnesses, ", ")))
-	fmt.Fprintf(&b, "variant:    %s\n", orDash(s.Variant))
+	fmt.Fprintf(&b, "variants:   %s\n", orDash(strings.Join(s.Variants, ", ")))
 	fmt.Fprintf(&b, "skill sets: %s\n", orDash(strings.Join(s.SkillSets, ", ")))
 	fmt.Fprintf(&b, "target:     %s\n", orDash(s.TargetHome))
 	if s.path != "" {

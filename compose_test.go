@@ -123,7 +123,7 @@ func TestRenderComposeLinkModeUsesExistingAndOverlay(t *testing.T) {
 		Sources:          []string{base},
 		LocalOverlay:     overlay,
 	}
-	out, err := renderCompose(c, []byte(`{"hostOnly":true}`), ModeLink)
+	out, err := renderCompose(c, []byte(`{"hostOnly":true}`), ModeLink, "/home/u")
 	if err != nil {
 		t.Fatalf("renderCompose: %v", err)
 	}
@@ -151,7 +151,7 @@ func TestRenderComposeCopyModeIgnoresHostState(t *testing.T) {
 		Sources:          []string{base},
 		LocalOverlay:     overlay,
 	}
-	out, err := renderCompose(c, []byte(`{"hostOnly":true}`), ModeCopy)
+	out, err := renderCompose(c, []byte(`{"hostOnly":true}`), ModeCopy, "/home/u")
 	if err != nil {
 		t.Fatalf("renderCompose: %v", err)
 	}

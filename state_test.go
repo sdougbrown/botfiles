@@ -39,7 +39,7 @@ func TestSaveAndLoadStateRoundTrip(t *testing.T) {
 		Version:    StateVersion,
 		Source:     "/home/u/.botfiles",
 		Harnesses:  []string{"poo", "claude"},
-		Variant:    "work",
+		Variants:   []string{"work"},
 		SkillSets:  []string{"core"},
 		Mode:       "link",
 		TargetHome: "/home/u",
@@ -61,7 +61,7 @@ func TestSaveAndLoadStateRoundTrip(t *testing.T) {
 	if loaded == nil {
 		t.Fatal("LoadState returned nil for an existing file")
 	}
-	if strings.Join(loaded.Harnesses, ",") != "poo,claude" || loaded.Variant != "work" || loaded.Source != st.Source {
+	if strings.Join(loaded.Harnesses, ",") != "poo,claude" || strings.Join(loaded.Variants, ",") != "work" || loaded.Source != st.Source {
 		t.Errorf("round trip = %+v", loaded)
 	}
 	if loaded.Path() != path {
@@ -132,12 +132,12 @@ func TestStateSummary(t *testing.T) {
 		Version:    StateVersion,
 		Source:     "/x/.botfiles",
 		Harnesses:  []string{"poo"},
-		Variant:    "work",
+		Variants:   []string{"work"},
 		Mode:       "link",
 		TargetHome: "/x",
 	}
 	out := st.Summary()
-	for _, want := range []string{"source:     /x/.botfiles", "mode:       link", "harnesses:  poo", "variant:    work", "skill sets: -"} {
+	for _, want := range []string{"source:     /x/.botfiles", "mode:       link", "harnesses:  poo", "variants:   work", "skill sets: -"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("summary missing %q:\n%s", want, out)
 		}
