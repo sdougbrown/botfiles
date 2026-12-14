@@ -64,8 +64,12 @@ func TestApplyLinkSymlinksAndComposes(t *testing.T) {
 	if info.Mode()&os.ModeSymlink == 0 {
 		t.Fatalf("%s is not a symlink", link)
 	}
-	if target, _ := os.Readlink(link); filepath.Clean(target) != filepath.Join(root, "rules", "AGENTS.md") {
-		t.Errorf("link target = %q", target)
+	wantTarget, err := filepath.EvalSymlinks(filepath.Join(root, "rules", "AGENTS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target, _ := os.Readlink(link); filepath.Clean(target) != wantTarget {
+		t.Errorf("link target = %q, want %q", target, wantTarget)
 	}
 
 	skill := filepath.Join(home, ".agents", "skills", "core")
