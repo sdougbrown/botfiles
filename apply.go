@@ -1,0 +1,465 @@
+package botfiles
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+// Mode selects how a resolved plan lands in a target home.
+type Mode int
+
+const (
+	// ModeLink symlinks files, directories, and skills into the target home
+	// and rebuilds composed JSON as real files. It is the workstation default.
+	ModeLink Mode = iota
+	// ModeCopy copies everything into the target home and never consults or
+	// writes host state. It is how Paddock builds a disposable home.
+	ModeCopy
+)
+
+// String names the mode as the CLI spells it.
+func (m Mode) String() string {
+	switch m {
+	case ModeLink:
+		return "link"
+	case ModeCopy:
+		return "copy"
+	}
+	return "unknown"
+}
+
+// ParseMode reads a mode name.
+func ParseMode(s string) (Mode, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "link":
+		return ModeLink, nil
+	case "copy":
+		return ModeCopy, nil
+	}
+	return 0, fmt.Errorf("unknown mode %q (want link or copy)", s)
+}
+
+// ApplyOptions tunes one Apply call.
+type ApplyOptions struct {
+	// DryRun reports what would happen without touching the target home.
+	DryRun bool
+	// Logf, when set, receives one line per action. It is for CLI narration;
+	// the library returns the same facts in Result.
+	Logf func(format string, args ...any)
+}
+
+// Result summarizes what Apply did (or would do, for a dry run).
+type Result struct {
+	Mode Mode
+	// Links are the destinations written, in sorted order.
+	Links []string
+	// Composed are the destinations rendered, in sorted order.
+	Composed []string
+	// Pruned are the stale symlinks removed, in sorted order.
+	Pruned []string
+	// Skipped names actions that were already up to date.
+	Skipped []string
+}
+
+func (r *Result) logf(opts ApplyOptions, format string, args ...any) {
+	if opts.Logf != nil {
+		opts.Logf(format, args...)
+	}
+}
+
+// Apply installs the resolved plan into targetHome.
+func (r *Resolved) Apply(targetHome string, mode Mode, opts ApplyOptions) (*Result, error) {
+	if r == nil || r.Manifest == nil {
+		return nil, errors.New("botfiles: nil resolved plan")
+	}
+	if strings.TrimSpace(targetHome) == "" {
+		return nil, errors.New("botfiles: no target home given")
+	}
+	home, err := filepath.Abs(targetHome)
+	if err != nil {
+		return nil, fmt.Errorf("botfiles: resolve target home %q: %w", targetHome, err)
+	}
+	if !opts.DryRun {
+		if err := ensureDir(home, 0o700); err != nil {
+			return nil, err
+		}
+	}
+
+	res := &Result{Mode: mode}
+
+	for _, link := range r.Links {
+		dest := filepath.Join(home, filepath.FromSlash(link.Dest))
+		if err := r.applyLink(home, dest, link, mode, opts, res); err != nil {
+			return nil, err
+		}
+	}
+
+	for _, c := range r.Composed {
+		dest := filepath.Join(home, filepath.FromSlash(c.Dest))
+		var existing []byte
+		if mode == ModeLink && c.PreserveExisting {
+			data, err := os.ReadFile(dest)
+			switch {
+			case err == nil:
+				existing = data
+			case errors.Is(err, os.ErrNotExist):
+			default:
+				return nil, fmt.Errorf("compose %s: read existing %s: %w", c.Dest, dest, err)
+			}
+		}
+		data, err := renderCompose(c, existing, mode)
+		if err != nil {
+			return nil, err
+		}
+		perm, dirPerm := os.FileMode(0o600), os.FileMode(0o700)
+		if mode == ModeLink {
+			perm, dirPerm = 0o644, 0o755
+		}
+		if opts.DryRun {
+			res.Composed = append(res.Composed, c.Dest)
+			res.logf(opts, "would compose %s", c.Dest)
+			continue
+		}
+		if changed, err := writeIfChanged(dest, data, perm, dirPerm); err != nil {
+			return nil, fmt.Errorf("compose %s: %w", c.Dest, err)
+		} else if !changed {
+			res.Skipped = append(res.Skipped, c.Dest)
+			res.logf(opts, "unchanged compose %s", c.Dest)
+			continue
+		}
+		res.Composed = append(res.Composed, c.Dest)
+		res.logf(opts, "compose %s", c.Dest)
+	}
+
+	if mode == ModeLink {
+		for _, dir := range r.SkillsDirs {
+			pruned, err := r.pruneSkills(home, dir, opts, res)
+			if err != nil {
+				return nil, err
+			}
+			res.Pruned = append(res.Pruned, pruned...)
+		}
+	}
+
+	sort.Strings(res.Links)
+	sort.Strings(res.Composed)
+	sort.Strings(res.Pruned)
+	sort.Strings(res.Skipped)
+	return res, nil
+}
+
+func (r *Resolved) applyLink(home, dest string, link Link, mode Mode, opts ApplyOptions, res *Result) error {
+	if opts.DryRun {
+		res.Links = append(res.Links, link.Dest)
+		if mode == ModeCopy {
+			res.logf(opts, "would copy %s <- %s", link.Dest, link.Source)
+		} else {
+			res.logf(opts, "would link %s -> %s", link.Dest, link.Source)
+		}
+		return nil
+	}
+	if err := ensureDestParent(home, dest, mode); err != nil {
+		return fmt.Errorf("%s: %w", link.Dest, err)
+	}
+	if mode == ModeCopy {
+		if err := replaceExisting(dest, link.Kind); err != nil {
+			return fmt.Errorf("%s: %w", link.Dest, err)
+		}
+		if link.Kind == KindFile {
+			if err := copyFile(link.Source, dest, 0o600); err != nil {
+				return fmt.Errorf("%s: %w", link.Dest, err)
+			}
+		} else {
+			if err := copyTree(link.Source, dest); err != nil {
+				return fmt.Errorf("%s: %w", link.Dest, err)
+			}
+		}
+		res.Links = append(res.Links, link.Dest)
+		res.logf(opts, "copy %s <- %s", link.Dest, link.Source)
+		return nil
+	}
+
+	if info, err := os.Lstat(dest); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			current, err := os.Readlink(dest)
+			if err != nil {
+				return fmt.Errorf("%s: read existing link: %w", link.Dest, err)
+			}
+			if filepath.Clean(current) == filepath.Clean(link.Source) {
+				res.Skipped = append(res.Skipped, link.Dest)
+				res.logf(opts, "unchanged link %s", link.Dest)
+				return nil
+			}
+			if err := os.Remove(dest); err != nil {
+				return fmt.Errorf("%s: remove stale link: %w", link.Dest, err)
+			}
+		} else {
+			return fmt.Errorf("%s exists and is not a symlink; move it aside so botfiles can manage it", link.Dest)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%s: %w", link.Dest, err)
+	}
+
+	if err := os.Symlink(link.Source, dest); err != nil {
+		return fmt.Errorf("%s: link to %s: %w", link.Dest, link.Source, err)
+	}
+	res.Links = append(res.Links, link.Dest)
+	res.logf(opts, "link %s -> %s", link.Dest, link.Source)
+	return nil
+}
+
+// pruneSkills removes orphan symlinks inside one managed skills directory. Only
+// symlinks whose resolved target lies inside <root>/skills are candidates, so
+// regular files, directories, and links elsewhere are never touched.
+func (r *Resolved) pruneSkills(home, skillsDir string, opts ApplyOptions, res *Result) ([]string, error) {
+	target := filepath.Join(home, filepath.FromSlash(skillsDir))
+	entries, err := os.ReadDir(target)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("prune %s: %w", skillsDir, err)
+	}
+	keep := map[string]bool{}
+	for _, link := range r.Links {
+		if link.Kind == KindSkill && link.SkillsDir == skillsDir {
+			keep[path.Base(link.Dest)] = true
+		}
+	}
+	skillsRoot := filepath.Join(r.Manifest.root, "skills")
+	pruned := []string{}
+	for _, entry := range entries {
+		if keep[entry.Name()] {
+			continue
+		}
+		if entry.Type()&os.ModeSymlink == 0 {
+			continue
+		}
+		full := filepath.Join(target, entry.Name())
+		if !linkTargetsSkills(skillsRoot, target, entry.Name()) {
+			continue
+		}
+		dest := path.Join(skillsDir, entry.Name())
+		if opts.DryRun {
+			pruned = append(pruned, dest)
+			res.logf(opts, "would prune %s", dest)
+			continue
+		}
+		if err := os.Remove(full); err != nil {
+			return nil, fmt.Errorf("prune %s: %w", dest, err)
+		}
+		pruned = append(pruned, dest)
+		res.logf(opts, "prune %s", dest)
+	}
+	return pruned, nil
+}
+
+// linkTargetsSkills reports whether one symlink's target lies inside the
+// botfiles skills tree. A resolvable target is compared after resolution; a
+// dangling link falls back to its literal target, so removing a skill directory
+// still lets its link be pruned.
+func linkTargetsSkills(skillsRoot, linkDir, name string) bool {
+	full := filepath.Join(linkDir, name)
+	info, err := os.Lstat(full)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return false
+	}
+	if real, err := filepath.EvalSymlinks(full); err == nil {
+		inside, _ := isInside(skillsRoot, real)
+		return inside
+	}
+	raw, err := os.Readlink(full)
+	if err != nil {
+		return false
+	}
+	if !filepath.IsAbs(raw) {
+		raw = filepath.Join(linkDir, raw)
+	}
+	raw = filepath.Clean(raw)
+	inside, _ := isInside(skillsRoot, raw)
+	return inside
+}
+
+// ensureDestParent creates the destination's parent directories inside home.
+// Copy mode additionally refuses a symlinked parent, because a disposable home
+// must not write through a link into the host filesystem.
+func ensureDestParent(home, dest string, mode Mode) error {
+	parent := filepath.Dir(dest)
+	inside, err := isInside(home, parent)
+	if err != nil {
+		return err
+	}
+	if !inside {
+		return fmt.Errorf("destination escapes the target home")
+	}
+	perm := os.FileMode(0o755)
+	if mode == ModeCopy {
+		perm = 0o700
+		if err := rejectSymlinkAncestors(home, parent); err != nil {
+			return err
+		}
+	}
+	return ensureDir(parent, perm)
+}
+
+// rejectSymlinkAncestors fails when any existing component between home and dir
+// is a symlink.
+func rejectSymlinkAncestors(home, dir string) error {
+	rel, err := filepath.Rel(home, dir)
+	if err != nil {
+		return err
+	}
+	cur := home
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%s is a symlink; copy mode requires a real directory", cur)
+		}
+	}
+	return nil
+}
+
+func ensureDir(dir string, perm os.FileMode) error {
+	info, err := os.Stat(dir)
+	if err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("%s exists and is not a directory", dir)
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return os.MkdirAll(dir, perm)
+}
+
+// replaceExisting removes a symlink or file at dest so a real entry can take
+// its place. A real directory is kept when a tree is being copied into it, and
+// refused otherwise so a file never overwrites a directory.
+func replaceExisting(dest string, kind Kind) error {
+	info, err := os.Lstat(dest)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+		if kind != KindFile {
+			return nil
+		}
+		return fmt.Errorf("%s exists and is a directory; botfiles manages a file there", dest)
+	}
+	if info.Mode()&os.ModeSymlink == 0 && !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is a special file; refusing to replace it", dest)
+	}
+	return os.Remove(dest)
+}
+
+func writeIfChanged(dest string, data []byte, perm, dirPerm os.FileMode) (bool, error) {
+	if info, err := os.Lstat(dest); err == nil {
+		if info.Mode()&os.ModeSymlink == 0 && !info.IsDir() {
+			old, err := os.ReadFile(dest)
+			if err == nil && string(old) == string(data) {
+				return false, nil
+			}
+		} else if info.IsDir() {
+			return false, fmt.Errorf("%s exists and is a directory", dest)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	if err := writeFileAtomic(dest, data, perm, dirPerm); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// copyFile writes src to dest with the given base permissions, preserving the
+// executable bit for the owner. The source must be a regular file.
+func copyFile(src, dest string, perm os.FileMode) error {
+	info, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", src)
+	}
+	if info.Mode()&0o100 != 0 {
+		perm |= 0o100
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	if err := out.Chmod(perm); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+// copyTree copies src to dest, creating directories private and files 0600 with
+// the owner execute bit preserved. Symlinks inside the tree are rejected.
+func copyTree(src, dest string) error {
+	root := src
+	return filepath.WalkDir(root, func(cur string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(root, cur)
+		if err != nil {
+			return err
+		}
+		out := dest
+		if rel != "." {
+			out = filepath.Join(dest, rel)
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		switch {
+		case info.Mode()&os.ModeSymlink != 0:
+			return fmt.Errorf("refusing to copy symlink %s; botfiles copy mode requires real files", cur)
+		case d.IsDir():
+			if err := os.MkdirAll(out, 0o700); err != nil {
+				return err
+			}
+			return os.Chmod(out, 0o700)
+		case info.Mode().IsRegular():
+			if err := os.MkdirAll(filepath.Dir(out), 0o700); err != nil {
+				return err
+			}
+			return copyFile(cur, out, 0o600)
+		default:
+			return fmt.Errorf("refusing to copy special file %s (%s)", cur, info.Mode())
+		}
+	})
+}

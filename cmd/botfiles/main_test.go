@@ -1,0 +1,375 @@
+package main
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const cliManifest = `
+version = 1
+
+[tools]
+rg = "14"
+
+[shared]
+skills_dir = ".agents/skills"
+skill_sets = ["core"]
+files = { "rules/AGENTS.md" = ".agents/AGENTS.md" }
+
+[skill_sets]
+core = ["core"]
+review = ["review"]
+
+[harnesses.poo]
+tools = { "github:sdougbrown/poo" = "0.26.1" }
+files = { "rules/AGENTS.md" = ".config/poo/AGENTS.md" }
+
+[harnesses.claude]
+skills_dir = ".claude/skills"
+skill_sets = ["core"]
+tools = { "npm:@anthropic-ai/claude-code" = "latest" }
+
+[variants.work]
+skill_sets_add = ["review"]
+`
+
+// cliFixture writes a manifest tree and returns its root.
+func cliFixture(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	files := map[string]string{
+		"botfiles.toml":          cliManifest,
+		"rules/AGENTS.md":        "# agents\n",
+		"skills/core/SKILL.md":   "core\n",
+		"skills/review/SKILL.md": "review\n",
+	}
+	for name, body := range files {
+		full := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return root
+}
+
+func runCLI(t *testing.T, args ...string) (string, string, error) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	err := run(args, &stdout, &stderr)
+	return stdout.String(), stderr.String(), err
+}
+
+func TestCLIInstallLinkThenStatus(t *testing.T) {
+	root := cliFixture(t)
+	stateDir := t.TempDir()
+	home := t.TempDir()
+	stateFile := filepath.Join(stateDir, "state.json")
+
+	stdout, _, err := runCLI(t, "install",
+		"--source", root,
+		"--harnesses", "poo,claude",
+		"--variant", "work",
+		"--skill-sets", "core",
+		"--link",
+		"--target", home,
+		"--state-file", stateFile,
+	)
+	if err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	if !strings.Contains(stdout, "installed") {
+		t.Errorf("stdout = %q", stdout)
+	}
+	if _, err := os.Lstat(filepath.Join(home, ".agents", "skills", "core")); err != nil {
+		t.Errorf("shared skill not linked: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(home, ".claude", "skills", "core")); err != nil {
+		t.Errorf("claude skill not linked: %v", err)
+	}
+	// skill-sets override narrowed the variant's addition away.
+	if _, err := os.Lstat(filepath.Join(home, ".agents", "skills", "review")); !os.IsNotExist(err) {
+		t.Errorf("override leaked the review skill: %v", err)
+	}
+	if _, err := os.Stat(stateFile); err != nil {
+		t.Fatalf("state file not written: %v", err)
+	}
+
+	status, _, err := runCLI(t, "status", "--state-file", stateFile)
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	for _, want := range []string{"poo, claude", "variant:    work", "skill sets: core", "mode:       link"} {
+		if !strings.Contains(status, want) {
+			t.Errorf("status missing %q:\n%s", want, status)
+		}
+	}
+}
+
+func TestCLIInstallReloadsSavedState(t *testing.T) {
+	root := cliFixture(t)
+	home := t.TempDir()
+	stateFile := filepath.Join(t.TempDir(), "state.json")
+
+	if _, _, err := runCLI(t, "install", "--source", root,
+		"--harnesses", "poo", "--variant", "work",
+		"--target", home, "--state-file", stateFile); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+
+	// A bare install reuses the saved source, harness, and variant.
+	stdout, _, err := runCLI(t, "install", "--link", "--target", home, "--state-file", stateFile)
+	if err != nil {
+		t.Fatalf("bare install: %v", err)
+	}
+	if !strings.Contains(stdout, "installed") {
+		t.Errorf("stdout = %q", stdout)
+	}
+	if _, err := os.Lstat(filepath.Join(home, ".config", "poo", "AGENTS.md")); err != nil {
+		t.Errorf("saved harness selection was not reapplied: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(home, ".agents", "skills", "review")); err != nil {
+		t.Errorf("saved variant was not reapplied: %v", err)
+	}
+}
+
+func TestCLIInstallExplicitFlagOverridesSavedState(t *testing.T) {
+	root := cliFixture(t)
+	home := t.TempDir()
+	stateFile := filepath.Join(t.TempDir(), "state.json")
+
+	if _, _, err := runCLI(t, "install", "--source", root,
+		"--harnesses", "poo", "--target", home, "--state-file", stateFile); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	if _, _, err := runCLI(t, "install", "--source", root,
+		"--harnesses", "claude", "--target", home, "--state-file", stateFile); err != nil {
+		t.Fatalf("install override: %v", err)
+	}
+
+	status, _, err := runCLI(t, "status", "--state-file", stateFile)
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if !strings.Contains(status, "harnesses:  claude") {
+		t.Errorf("state did not record the override:\n%s", status)
+	}
+	if strings.Contains(status, "poo") {
+		t.Errorf("state kept the old harness:\n%s", status)
+	}
+}
+
+func TestCLICopyModeNeverTouchesState(t *testing.T) {
+	root := cliFixture(t)
+	home := t.TempDir()
+	stateFile := filepath.Join(t.TempDir(), "state.json")
+
+	if _, _, err := runCLI(t, "install", "--source", root,
+		"--harnesses", "poo", "--copy",
+		"--target", home, "--state-file", stateFile); err != nil {
+		t.Fatalf("copy install: %v", err)
+	}
+	if _, err := os.Stat(stateFile); !os.IsNotExist(err) {
+		t.Fatalf("copy mode wrote state: %v", err)
+	}
+	if info, err := os.Lstat(filepath.Join(home, ".agents", "AGENTS.md")); err != nil {
+		t.Fatalf("stat: %v", err)
+	} else if info.Mode()&os.ModeSymlink != 0 {
+		t.Error("copy mode linked")
+	}
+
+	// A later link install with the same state file must not read a stale
+	// selection written by copy, so it starts from an empty home.
+	linkHome := t.TempDir()
+	if _, _, err := runCLI(t, "install", "--source", root,
+		"--harnesses", "claude", "--link",
+		"--target", linkHome, "--state-file", stateFile); err != nil {
+		t.Fatalf("link install: %v", err)
+	}
+	status, _, err := runCLI(t, "status", "--state-file", stateFile)
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if !strings.Contains(status, "harnesses:  claude") {
+		t.Errorf("status = %s", status)
+	}
+}
+
+func TestCLIInstallRejectsConflictingModes(t *testing.T) {
+	if _, _, err := runCLI(t, "install", "--link", "--copy"); err == nil {
+		t.Fatal("install accepted --link and --copy together")
+	}
+}
+
+func TestCLIInstallDryRun(t *testing.T) {
+	root := cliFixture(t)
+	home := filepath.Join(t.TempDir(), "home")
+	stdout, _, err := runCLI(t, "install", "--source", root, "--harnesses", "poo",
+		"--link", "--target", home, "--dry-run",
+		"--state-file", filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	if !strings.Contains(stdout, "dry run") {
+		t.Errorf("stdout = %q", stdout)
+	}
+	if _, err := os.Stat(home); !os.IsNotExist(err) {
+		t.Errorf("dry run created %s", home)
+	}
+}
+
+func TestCLIStatusWithoutState(t *testing.T) {
+	stdout, _, err := runCLI(t, "status", "--state-file", filepath.Join(t.TempDir(), "absent.json"))
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if !strings.Contains(stdout, "no saved selection") {
+		t.Errorf("stdout = %q", stdout)
+	}
+}
+
+func TestCLIToolsEmitsMergedMise(t *testing.T) {
+	root := cliFixture(t)
+	stdout, _, err := runCLI(t, "tools", "--source", root, "--harnesses", "poo,claude")
+	if err != nil {
+		t.Fatalf("tools: %v", err)
+	}
+	want := `[tools]
+"github:sdougbrown/poo" = "0.26.1"
+"npm:@anthropic-ai/claude-code" = "latest"
+rg = "14"
+`
+	if stdout != want {
+		t.Errorf("tools =\n%s\nwant\n%s", stdout, want)
+	}
+
+	stdout, _, err = runCLI(t, "tools", "--source", root, "--harnesses", "claude")
+	if err != nil {
+		t.Fatalf("tools: %v", err)
+	}
+	if strings.Contains(stdout, "poo") {
+		t.Errorf("tools leaked an unselected harness:\n%s", stdout)
+	}
+}
+
+func TestCLIToolsEmptySelection(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "botfiles.toml"), []byte("version = 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout, _, err := runCLI(t, "tools", "--source", root)
+	if err != nil {
+		t.Fatalf("tools: %v", err)
+	}
+	if strings.TrimSpace(stdout) != "[tools]" {
+		t.Errorf("tools = %q", stdout)
+	}
+}
+
+func TestCLICheckCleanAndBroken(t *testing.T) {
+	root := cliFixture(t)
+	home := t.TempDir()
+	if _, _, err := runCLI(t, "install", "--source", root, "--harnesses", "poo",
+		"--target", home, "--state-file", filepath.Join(t.TempDir(), "s.json")); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	stdout, _, err := runCLI(t, "check", "--source", root, "--harnesses", "poo", "--target", home)
+	if err != nil {
+		t.Fatalf("check: %v", err)
+	}
+	if !strings.Contains(stdout, "consistent") {
+		t.Errorf("check stdout = %q", stdout)
+	}
+
+	if err := os.WriteFile(filepath.Join(root, "botfiles.toml"),
+		[]byte(strings.Replace(cliManifest, `core = ["core"]`, `core = ["core", "ghost"]`, 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	if err := run([]string{"check", "--source", root}, &bytes.Buffer{}, &stderr); err == nil {
+		t.Fatal("check passed with a missing skill")
+	}
+}
+
+func TestCLIVersionAndUsage(t *testing.T) {
+	stdout, _, err := runCLI(t, "version")
+	if err != nil {
+		t.Fatalf("version: %v", err)
+	}
+	if !strings.HasPrefix(stdout, "botfiles ") {
+		t.Errorf("version = %q", stdout)
+	}
+
+	stdout, _, err = runCLI(t)
+	if err != nil {
+		t.Fatalf("no args: %v", err)
+	}
+	if !strings.Contains(stdout, "Usage:") {
+		t.Errorf("usage = %q", stdout)
+	}
+
+	if _, _, err := runCLI(t, "nonsense"); err == nil {
+		t.Fatal("unknown command was accepted")
+	}
+}
+
+func TestCLIInstallPerFlagStateOverride(t *testing.T) {
+	root := cliFixture(t)
+	home := t.TempDir()
+	stateFile := filepath.Join(t.TempDir(), "state.json")
+
+	if _, _, err := runCLI(t, "install", "--source", root,
+		"--harnesses", "poo", "--variant", "work", "--skill-sets", "core",
+		"--target", home, "--state-file", stateFile); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	// Passing only --variant keeps the saved harnesses and skill sets.
+	if _, _, err := runCLI(t, "install", "--source", root, "--link",
+		"--target", home, "--state-file", stateFile); err != nil {
+		t.Fatalf("bare install: %v", err)
+	}
+	status, _, err := runCLI(t, "status", "--state-file", stateFile)
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	for _, want := range []string{"harnesses:  poo", "variant:    work", "skill sets: core"} {
+		if !strings.Contains(status, want) {
+			t.Errorf("status missing %q:\n%s", want, status)
+		}
+	}
+}
+
+func TestCLIInstallQuiet(t *testing.T) {
+	root := cliFixture(t)
+	stdout, _, err := runCLI(t, "install", "--source", root, "--harnesses", "poo",
+		"--target", t.TempDir(), "--state-file", filepath.Join(t.TempDir(), "s.json"),
+		"--quiet")
+	if err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	if strings.Contains(stdout, "link ") {
+		t.Errorf("quiet install narrated actions:\n%s", stdout)
+	}
+	if !strings.Contains(stdout, "installed") {
+		t.Errorf("quiet install hid its summary:\n%s", stdout)
+	}
+}
+
+func TestCLIInstallUnknownSelectorsFail(t *testing.T) {
+	root := cliFixture(t)
+	for _, args := range [][]string{
+		{"--source", root, "--harnesses", "ghost", "--target", t.TempDir()},
+		{"--source", root, "--variant", "ghost", "--target", t.TempDir()},
+		{"--source", root, "--skill-sets", "ghost", "--target", t.TempDir()},
+	} {
+		if _, _, err := runCLI(t, append([]string{"install"}, append(args,
+			"--state-file", filepath.Join(t.TempDir(), "s.json"))...)...); err == nil {
+			t.Errorf("install accepted %v", args)
+		}
+	}
+}
