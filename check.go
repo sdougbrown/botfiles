@@ -196,6 +196,10 @@ func checkTarget(home string, r *Resolved, add func(string, string, string, ...a
 	}
 	for _, dir := range r.SkillsDirs {
 		target := filepath.Join(home, filepath.FromSlash(dir))
+		if info, lerr := os.Lstat(target); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			add("error", dir, "managed skills directory is a symlink; replace it with a real directory so botfiles can manage per-skill links")
+			continue
+		}
 		entries, err := os.ReadDir(target)
 		if err != nil {
 			if os.IsNotExist(err) {

@@ -525,3 +525,32 @@ func TestResolveNoHarnessStillInstallsShared(t *testing.T) {
 		}
 	}
 }
+
+func TestGlobSkillSetSkipsHiddenDirs(t *testing.T) {
+	root := baseTree(t)
+	if err := os.MkdirAll(filepath.Join(root, "skills", ".trash", "old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "skills", ".trash", "old", "SKILL.md"), []byte("# trash\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m := writeManifest(t, root, `
+version = 1
+
+[shared]
+skills_dir = ".agents/skills"
+skill_sets = ["all"]
+
+[skill_sets]
+all = { include = ["*"] }
+`)
+	res, err := m.Resolve(Select{})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	for _, link := range res.Links {
+		if strings.Contains(link.Dest, ".trash") {
+			t.Fatalf("hidden dir leaked into glob skill set: %s", link.Dest)
+		}
+	}
+}

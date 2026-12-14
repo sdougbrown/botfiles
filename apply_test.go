@@ -500,3 +500,122 @@ both = ["core", "gone"]
 		t.Errorf("pruned = %v, want the dangling skill link", out.Pruned)
 	}
 }
+
+func TestApplyCopyDereferencesIntraRootSymlinks(t *testing.T) {
+	root := newTree(t, map[string]string{
+		"prompts/shared.md":        "# shared prompt\n",
+		"prompts/refs/a.md":        "ref-a\n",
+		"skills/review/SKILL.md":   "# review\n",
+		"opencode/prompts/plan.md": "# plan\n",
+	})
+	if err := os.Symlink("../../prompts/shared.md", filepath.Join(root, "skills", "review", "prompt.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../prompts/refs", filepath.Join(root, "skills", "review", "refs")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../prompts/shared.md", filepath.Join(root, "opencode", "prompts", "shared.md")); err != nil {
+		t.Fatal(err)
+	}
+	m := writeManifest(t, root, `
+version = 1
+
+[shared]
+skills_dir = ".agents/skills"
+skill_sets = ["r"]
+dirs = { "opencode/prompts" = ".config/opencode/prompts" }
+
+[skill_sets]
+r = ["review"]
+`)
+	res, err := m.Resolve(Select{})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	home := t.TempDir()
+	if _, err := res.Apply(home, ModeCopy, ApplyOptions{}); err != nil {
+		t.Fatalf("Apply copy: %v", err)
+	}
+	for _, rel := range []string{
+		".agents/skills/review/prompt.md",
+		".agents/skills/review/refs/a.md",
+		".config/opencode/prompts/shared.md",
+	} {
+		full := filepath.Join(home, filepath.FromSlash(rel))
+		info, err := os.Lstat(full)
+		if err != nil {
+			t.Fatalf("stat %s: %v", rel, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			t.Errorf("%s is a symlink; copy mode must materialize real files", rel)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Errorf("%s mode = %o, want 0600", rel, info.Mode().Perm())
+		}
+	}
+	got, err := os.ReadFile(filepath.Join(home, ".agents/skills/review/prompt.md"))
+	if err != nil || string(got) != "# shared prompt\n" {
+		t.Fatalf("copied prompt = %q (%v)", got, err)
+	}
+
+	// A symlink cycle inside the tree must fail closed.
+	cycleRoot := newTree(t, map[string]string{"tree/sub/file.txt": "x\n"})
+	if err := os.Symlink("..", filepath.Join(cycleRoot, "tree", "sub", "loop")); err != nil {
+		t.Fatal(err)
+	}
+	cm := writeManifest(t, cycleRoot, "version = 1\n[shared]\ndirs = { \"tree\" = \".tree\" }\n")
+	cres, err := cm.Resolve(Select{})
+	if err != nil {
+		t.Fatalf("Resolve cycle: %v", err)
+	}
+	if _, err := cres.Apply(t.TempDir(), ModeCopy, ApplyOptions{}); err == nil || !strings.Contains(err.Error(), "cycle") {
+		t.Fatalf("Apply cycle error = %v, want cycle refusal", err)
+	}
+}
+
+func TestApplyLinkRefusesSymlinkedSkillsDir(t *testing.T) {
+	root := newTree(t, map[string]string{
+		"skills/core/SKILL.md": "# core\n",
+	})
+	m := writeManifest(t, root, `
+version = 1
+
+[shared]
+skills_dir = ".claude/skills"
+skill_sets = ["c"]
+
+[skill_sets]
+c = ["core"]
+`)
+	res, err := m.Resolve(Select{})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Legacy whole-dir symlink pointing directly at <root>/skills.
+	if err := os.Symlink(filepath.Join(root, "skills"), filepath.Join(home, ".claude", "skills")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := res.Apply(home, ModeLink, ApplyOptions{}); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("Apply link error = %v, want symlinked skills_dir refusal", err)
+	}
+	// Ensure <root>/skills/core was never clobbered into a symlink.
+	info, err := os.Lstat(filepath.Join(root, "skills", "core"))
+	if err != nil || info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("source skill was corrupted: info=%v err=%v", info, err)
+	}
+	// Check must also flag the symlinked skills_dir as an error.
+	findings := Check(m, CheckOptions{TargetHome: home})
+	found := false
+	for _, f := range findings {
+		if f.Level == "error" && f.Where == ".claude/skills" && strings.Contains(f.Message, "symlink") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("Check findings = %v, want symlinked .claude/skills error", findings)
+	}
+}

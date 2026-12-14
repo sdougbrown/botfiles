@@ -188,9 +188,10 @@ real directories, or symlinks pointing elsewhere.
 
 Ignores `preserve_existing`, `local_overlay`, and the workstation state file.
 Copies files, directories, and skills as real entries with `0700`/`0600`
-(keeping the owner execute bit), rejects symlinks inside copied trees, and
-writes composed files atomically with `0600`. It ignores `[workstation]` and
-`only_if_exists` entirely.
+(keeping the owner execute bit), dereferences intra-root symlinks into real
+entries while rejecting any symlink that escapes the botfiles root or cycles,
+and writes composed files atomically with `0600`. It ignores `[workstation]`
+and `only_if_exists` entirely.
 
 ## Library use
 

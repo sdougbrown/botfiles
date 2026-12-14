@@ -849,6 +849,9 @@ func (m *Manifest) expandGlobSet(name string, ss *SkillSet, stack []string) ([]s
 			if !entry.IsDir() {
 				continue
 			}
+			if strings.HasPrefix(entry.Name(), ".") && !strings.HasPrefix(pattern, ".") {
+				continue
+			}
 			ok, err := path.Match(pattern, entry.Name())
 			if err != nil {
 				return nil, fmt.Errorf("skill set %q: bad pattern %q: %w", name, pattern, err)

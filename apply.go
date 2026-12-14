@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path"
@@ -414,6 +413,11 @@ func (r *Resolved) applyLink(home, dest string, link Link, mode Mode, opts Apply
 		}
 		return nil
 	}
+	if link.Kind == KindSkill {
+		if err := rejectSymlinkAncestors(home, filepath.Join(home, filepath.FromSlash(link.SkillsDir))); err != nil {
+			return fmt.Errorf("%s: %w", link.Dest, err)
+		}
+	}
 	if err := ensureDestParent(home, dest, mode); err != nil {
 		return fmt.Errorf("%s: %w", link.Dest, err)
 	}
@@ -426,7 +430,7 @@ func (r *Resolved) applyLink(home, dest string, link Link, mode Mode, opts Apply
 				return fmt.Errorf("%s: %w", link.Dest, err)
 			}
 		} else {
-			if err := copyTree(link.Source, dest); err != nil {
+			if err := copyTree(link.Source, dest, r.Manifest.root); err != nil {
 				return fmt.Errorf("%s: %w", link.Dest, err)
 			}
 		}
@@ -469,6 +473,9 @@ func (r *Resolved) applyLink(home, dest string, link Link, mode Mode, opts Apply
 // regular files, directories, and links elsewhere are never touched.
 func (r *Resolved) pruneSkills(home, skillsDir string, p *Plan, opts ApplyOptions, res *Result) ([]string, error) {
 	target := filepath.Join(home, filepath.FromSlash(skillsDir))
+	if err := rejectSymlinkAncestors(home, target); err != nil {
+		return nil, fmt.Errorf("prune %s: %w", skillsDir, err)
+	}
 	entries, err := os.ReadDir(target)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -574,7 +581,7 @@ func rejectSymlinkAncestors(home, dir string) error {
 			return err
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("%s is a symlink; copy mode requires a real directory", cur)
+			return fmt.Errorf("%s is a symlink; requires a real directory", cur)
 		}
 	}
 	return nil
@@ -670,40 +677,86 @@ func copyFile(src, dest string, perm os.FileMode) error {
 }
 
 // copyTree copies src to dest, creating directories private and files 0600 with
-// the owner execute bit preserved. Symlinks inside the tree are rejected.
-func copyTree(src, dest string) error {
-	root := src
-	return filepath.WalkDir(root, func(cur string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		rel, err := filepath.Rel(root, cur)
+// the owner execute bit preserved. Symlinks that resolve strictly inside root
+// are dereferenced into real files or directories; any symlink that escapes
+// root, dangles, or forms a directory cycle fails closed.
+func copyTree(src, dest, root string) error {
+	realSrc, err := filepath.EvalSymlinks(src)
+	if err != nil {
+		return err
+	}
+	return copyTreeWalk(realSrc, dest, root, map[string]bool{realSrc: true})
+}
+
+func copyTreeWalk(src, dest, root string, active map[string]bool) error {
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dest, 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(dest, 0o700); err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		cur := filepath.Join(src, entry.Name())
+		out := filepath.Join(dest, entry.Name())
+		info, err := os.Lstat(cur)
 		if err != nil {
 			return err
 		}
-		out := dest
-		if rel != "." {
-			out = filepath.Join(dest, rel)
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
+		if info.Mode()&os.ModeSymlink != 0 {
+			real, err := filepath.EvalSymlinks(cur)
+			if err != nil {
+				return fmt.Errorf("refusing to copy dangling symlink %s: %w", cur, err)
+			}
+			inside, err := isInside(root, real)
+			if err != nil {
+				return err
+			}
+			if !inside {
+				return fmt.Errorf("refusing to copy symlink %s: target %s escapes botfiles root", cur, real)
+			}
+			targetInfo, err := os.Stat(real)
+			if err != nil {
+				return err
+			}
+			switch {
+			case targetInfo.IsDir():
+				if active[real] {
+					return fmt.Errorf("refusing to copy symlink %s: directory cycle at %s", cur, real)
+				}
+				active[real] = true
+				err := copyTreeWalk(real, out, root, active)
+				delete(active, real)
+				if err != nil {
+					return err
+				}
+			case targetInfo.Mode().IsRegular():
+				if err := copyFile(real, out, 0o600); err != nil {
+					return err
+				}
+			default:
+				return fmt.Errorf("refusing to copy symlink %s to special file (%s)", cur, targetInfo.Mode())
+			}
+			continue
 		}
 		switch {
-		case info.Mode()&os.ModeSymlink != 0:
-			return fmt.Errorf("refusing to copy symlink %s; botfiles copy mode requires real files", cur)
-		case d.IsDir():
-			if err := os.MkdirAll(out, 0o700); err != nil {
+		case info.IsDir():
+			active[cur] = true
+			err := copyTreeWalk(cur, out, root, active)
+			delete(active, cur)
+			if err != nil {
 				return err
 			}
-			return os.Chmod(out, 0o700)
 		case info.Mode().IsRegular():
-			if err := os.MkdirAll(filepath.Dir(out), 0o700); err != nil {
+			if err := copyFile(cur, out, 0o600); err != nil {
 				return err
 			}
-			return copyFile(cur, out, 0o600)
 		default:
 			return fmt.Errorf("refusing to copy special file %s (%s)", cur, info.Mode())
 		}
-	})
+	}
+	return nil
 }
