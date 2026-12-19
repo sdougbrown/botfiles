@@ -58,7 +58,7 @@ nfpms:
     package_name: botfiles
     vendor: sdougbrown
     homepage: https://github.com/sdougbrown/botfiles
-    maintainer: Doug Brown <https://github.com/sdougbrown>
+    maintainer: Doug Brown <doug@github.douggo.com>
     description: One manifest for portable agent homes, skills, configs, and tools
     formats:
       - deb
