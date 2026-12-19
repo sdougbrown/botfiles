@@ -1,0 +1,65 @@
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+version: 2
+
+project_name: botfiles
+
+builds:
+  - id: botfiles
+    binary: botfiles
+    main: ./cmd/botfiles
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ .Tag }}
+    goos:
+      - darwin
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - formats: [tar.gz]
+    name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  sort: asc
+
+release:
+  draft: false
+  prerelease: auto
+
+homebrew_casks:
+  - name: botfiles
+    directory: Casks
+    homepage: https://github.com/sdougbrown/botfiles
+    description: "One manifest for portable agent homes, skills, configs, and tools"
+    repository:
+      owner: sdougbrown
+      name: homebrew-tap
+      branch: main
+      token: '{{ index .Env "HOMEBREW_TAP_GITHUB_TOKEN" }}'
+    skip_upload: '{{ if not (index .Env "HOMEBREW_TAP_GITHUB_TOKEN") }}true{{ else }}auto{{ end }}'
+    hooks:
+      post:
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/botfiles"]
+          end
+
+nfpms:
+  - id: botfiles
+    package_name: botfiles
+    vendor: sdougbrown
+    homepage: https://github.com/sdougbrown/botfiles
+    maintainer: Doug Brown <https://github.com/sdougbrown>
+    description: One manifest for portable agent homes, skills, configs, and tools
+    formats:
+      - deb
+      - rpm

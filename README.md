@@ -8,6 +8,38 @@ links on a workstation or a clean copy inside a disposable container.
 Module: `github.com/sdougbrown/botfiles`. Dependencies: the Go standard library
 plus `github.com/pelletier/go-toml/v2`.
 
+## Install
+
+### Homebrew (macOS)
+
+```sh
+brew install sdougbrown/tap/botfiles
+```
+
+### mise (macOS and Linux)
+
+```sh
+mise use -g github:sdougbrown/botfiles
+```
+
+### Install script (macOS and Linux)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/sdougbrown/botfiles/main/install.sh | sh
+```
+
+The script downloads the release archive for your platform, verifies its SHA-256 checksum, and installs `botfiles` to `~/.local/bin` (override with `BINDIR=/usr/local/bin`).
+
+### Linux packages (`.deb` / `.rpm`)
+
+Download `.deb` or `.rpm` packages from [GitHub Releases](https://github.com/sdougbrown/botfiles/releases/latest).
+
+### Go install
+
+```sh
+go install github.com/sdougbrown/botfiles/cmd/botfiles@latest
+```
+
 ## Quickstart
 
 ```sh
