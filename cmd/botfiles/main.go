@@ -23,12 +23,14 @@ var version = "0.2.0"
 const usage = `botfiles - install an agent home from botfiles.toml
 
 Usage:
-  botfiles install [flags]   install the selected layers into a target home
-  botfiles fetch   [flags]   clone or update declared [skill_sources] repos
-  botfiles status  [flags]   print the saved workstation selection
-  botfiles check   [flags]   validate the manifest, skills, and installed links
-  botfiles tools   [flags]   print the merged mise.toml for a selection
-  botfiles version           print the version
+  botfiles install     [flags]      install the selected layers into a target home
+  botfiles fetch       [flags]      clone or update declared [skill_sources] repos
+  botfiles status      [flags]      print the saved workstation selection
+  botfiles check       [flags]      validate the manifest, skills, and installed links
+  botfiles tools       [flags]      print the merged mise.toml for a selection
+  botfiles self-update [flags]      update the botfiles CLI binary
+  botfiles completion  <shell>      generate shell completion script (zsh, bash, fish)
+  botfiles version                  print the version
 
 Run "botfiles <command> -h" for the flags of one command.
 `
@@ -73,6 +75,12 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runCheck(args[1:], stdout)
 	case "tools":
 		return runTools(args[1:], stdout)
+	case "self-update":
+		return runSelfUpdate(args[1:], stdout, stderr)
+	case "completion":
+		return runCompletion(args[1:], stdout, stderr)
+	case "__complete":
+		return runCompleteHelper(args[1:], stdout)
 	case "version", "--version", "-v":
 		fmt.Fprintf(stdout, "botfiles %s\n", version)
 		return nil
