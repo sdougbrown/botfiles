@@ -24,9 +24,10 @@ const usage = `botfiles - install an agent home from botfiles.toml
 
 Usage:
   botfiles install [flags]   install the selected layers into a target home
-  botfiles status [flags]    print the saved workstation selection
-  botfiles check  [flags]    validate the manifest, skills, and installed links
-  botfiles tools  [flags]    print the merged mise.toml for a selection
+  botfiles fetch   [flags]   clone or update declared [skill_sources] repos
+  botfiles status  [flags]   print the saved workstation selection
+  botfiles check   [flags]   validate the manifest, skills, and installed links
+  botfiles tools   [flags]   print the merged mise.toml for a selection
   botfiles version           print the version
 
 Run "botfiles <command> -h" for the flags of one command.
@@ -64,6 +65,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 	switch args[0] {
 	case "install":
 		return runInstall(args[1:], stdout, stderr)
+	case "fetch":
+		return runFetch(args[1:], stdout, stderr)
 	case "status":
 		return runStatus(args[1:], stdout)
 	case "check":
@@ -278,6 +281,68 @@ func defaultSource() (string, error) {
 		return "", fmt.Errorf("locate home directory: %w", err)
 	}
 	return filepath.Join(home, ".botfiles"), nil
+}
+
+func runFetch(args []string, stdout, stderr io.Writer) error {
+	var source, stateFile string
+	var dryRun, quiet bool
+	fs := flagSet("fetch", stderr)
+	fs.StringVar(&source, "source", "", "botfiles directory containing botfiles.toml")
+	fs.StringVar(&stateFile, "state-file", "", "workstation state file (default: XDG state dir)")
+	fs.BoolVar(&dryRun, "dry-run", false, "report actions without cloning or updating")
+	fs.BoolVar(&quiet, "quiet", false, "suppress per-source output")
+	fs.Usage = func() {
+		fmt.Fprintf(stderr, "Usage: botfiles fetch [flags] [source ...]\n\n")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if source == "" {
+		saved, err := botfiles.LoadState(stateFile)
+		if err != nil {
+			return fmt.Errorf("fetch: %w", err)
+		}
+		if saved != nil && saved.Source != "" {
+			source = saved.Source
+		}
+	}
+	if source == "" {
+		var err error
+		source, err = defaultSource()
+		if err != nil {
+			return fmt.Errorf("fetch: %w", err)
+		}
+	}
+	m, err := botfiles.Load(source)
+	if err != nil {
+		return fmt.Errorf("fetch: %w", err)
+	}
+	opts := botfiles.FetchOptions{
+		Sources: fs.Args(),
+		DryRun:  dryRun,
+	}
+	if !quiet {
+		opts.Logf = func(format string, args ...any) {
+			fmt.Fprintf(stdout, format+"\n", args...)
+		}
+	}
+	res, err := m.Fetch(opts)
+	if err != nil {
+		return fmt.Errorf("fetch: %w", err)
+	}
+	if len(res.Cloned) == 0 && len(res.Updated) == 0 && len(res.Skipped) == 0 {
+		fmt.Fprintln(stdout, "no skill sources declared")
+		return nil
+	}
+	if dryRun {
+		fmt.Fprintf(stdout, "dry run: %d clone(s), %d update(s), %d skipped\n",
+			len(res.Cloned), len(res.Updated), len(res.Skipped))
+	} else {
+		fmt.Fprintf(stdout, "fetched: %d cloned, %d updated, %d skipped\n",
+			len(res.Cloned), len(res.Updated), len(res.Skipped))
+	}
+	return nil
 }
 
 func runStatus(args []string, stdout io.Writer) error {

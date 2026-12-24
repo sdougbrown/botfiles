@@ -1,6 +1,7 @@
 package botfiles
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -50,6 +51,12 @@ func Check(m *Manifest, opts CheckOptions) []CheckFinding {
 	if m == nil {
 		add("error", "manifest", "no manifest loaded")
 		return sortFindings(findings)
+	}
+
+	for _, name := range m.SkillSourceNames() {
+		if _, _, err := m.skillSourceRoot(name); err != nil {
+			add("error", "skill_sources."+name, "%v", err)
+		}
 	}
 
 	for _, name := range m.SkillSetNames() {
@@ -133,17 +140,21 @@ func Check(m *Manifest, opts CheckOptions) []CheckFinding {
 
 // checkSkillSet expands one set and proves every named skill directory exists.
 func (m *Manifest) checkSkillSet(name string) error {
-	names, err := m.expandSkillSet(name, nil)
+	refs, err := m.expandSkillSetRefs(name, nil)
 	if err != nil {
 		return err
 	}
-	if len(names) == 0 {
+	if len(refs) == 0 {
 		return fmt.Errorf("expands to no skills")
 	}
 	var missing []string
-	for _, skill := range names {
-		if _, err := m.skillSource(skill); err != nil {
-			missing = append(missing, skill)
+	for _, ref := range refs {
+		if _, _, err := m.skillSourcePath(ref); err != nil {
+			if errors.Is(err, errSkillMissing) {
+				missing = append(missing, ref.name)
+				continue
+			}
+			return err
 		}
 	}
 	if len(missing) > 0 {
@@ -218,16 +229,12 @@ func checkTarget(home string, r *Resolved, add func(string, string, string, ...a
 			continue
 		}
 		orphans := []string{}
-		skillsRoot := filepath.Join(r.Manifest.root, "skills")
+		managedRoots := managedSkillRoots(r.Manifest.root)
 		for _, entry := range entries {
 			if keep[entry.Name()] || entry.Type()&os.ModeSymlink == 0 {
 				continue
 			}
-			real, err := filepath.EvalSymlinks(filepath.Join(target, entry.Name()))
-			if err != nil {
-				continue
-			}
-			if inside, _ := isInside(skillsRoot, real); inside {
+			if linkTargetsManagedSkills(managedRoots, target, entry.Name()) {
 				orphans = append(orphans, entry.Name())
 			}
 		}

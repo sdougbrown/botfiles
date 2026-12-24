@@ -388,3 +388,84 @@ func TestCLIInstallUnknownSelectorsFail(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIFetch(t *testing.T) {
+	// Manifest without skill_sources reports cleanly.
+	root := cliFixture(t)
+	stdout, _, err := runCLI(t, "fetch", "--source", root)
+	if err != nil {
+		t.Fatalf("fetch empty: %v", err)
+	}
+	if !strings.Contains(stdout, "no skill sources declared") {
+		t.Errorf("stdout = %q", stdout)
+	}
+
+	// Manifest with a symlinked external source skips it cleanly.
+	devRepo := t.TempDir()
+	skillFile := filepath.Join(devRepo, "skills", "ext", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(skillFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(skillFile, []byte("ext\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manifest := cliManifest + `
+[skill_sources.ext]
+repo = "github:example/ext"
+ref = "main"
+`
+	if err := os.WriteFile(filepath.Join(root, "botfiles.toml"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, ".skill-sources"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(devRepo, filepath.Join(root, ".skill-sources", "ext")); err != nil {
+		t.Fatal(err)
+	}
+
+	stdout, _, err = runCLI(t, "fetch", "--source", root, "ext")
+	if err != nil {
+		t.Fatalf("fetch ext: %v", err)
+	}
+	if !strings.Contains(stdout, "fetched: 0 cloned, 0 updated, 1 skipped") {
+		t.Errorf("stdout = %q", stdout)
+	}
+
+	// Quiet mode suppresses per-source lines, keeps summary.
+	stdout, _, err = runCLI(t, "fetch", "--source", root, "--quiet", "ext")
+	if err != nil {
+		t.Fatalf("fetch quiet: %v", err)
+	}
+	if strings.Contains(stdout, "skip ext") || !strings.Contains(stdout, "fetched:") {
+		t.Errorf("quiet stdout = %q", stdout)
+	}
+
+	// Saved workstation state supplies --source when omitted.
+	stateFile := filepath.Join(t.TempDir(), "state.json")
+	if _, _, err := runCLI(t, "install", "--source", root, "--harnesses", "poo",
+		"--target", t.TempDir(), "--state-file", stateFile); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	stdout, _, err = runCLI(t, "fetch", "--state-file", stateFile, "ext")
+	if err != nil {
+		t.Fatalf("fetch via saved state: %v", err)
+	}
+	if !strings.Contains(stdout, "1 skipped") {
+		t.Errorf("saved-state fetch stdout = %q", stdout)
+	}
+
+	// Corrupt state file fails closed instead of falling back to ~/.botfiles.
+	badState := filepath.Join(t.TempDir(), "bad-state.json")
+	if err := os.WriteFile(badState, []byte("{not valid json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runCLI(t, "fetch", "--state-file", badState, "ext"); err == nil || !strings.Contains(err.Error(), "parse state") {
+		t.Fatalf("fetch with corrupt state = %v, want parse state error", err)
+	}
+
+	// Unknown source fails closed.
+	if _, _, err := runCLI(t, "fetch", "--source", root, "ghost"); err == nil {
+		t.Fatal("fetch accepted unknown source")
+	}
+}

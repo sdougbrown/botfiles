@@ -80,11 +80,12 @@ func (k Kind) String() string {
 	return "unknown"
 }
 
-// Link maps one home-relative destination to one source inside the botfiles root.
+// Link maps one home-relative destination to one source inside the botfiles
+// root (or inside a declared skill source root).
 type Link struct {
 	// Dest is a clean, home-relative destination path.
 	Dest string
-	// Source is the absolute source path inside the botfiles root.
+	// Source is the absolute source path.
 	Source string
 	// Kind says whether Source is a file, a directory, or a skill directory.
 	Kind Kind
@@ -93,6 +94,10 @@ type Link struct {
 	// Label names the manifest entry that produced the link, for diagnostics.
 	Label string
 
+	// sourceRoot is the symlink-containment root enforced by ModeCopy when
+	// copying Source. Empty defaults to the manifest root.
+	sourceRoot string
+
 	// origins records every layer that mapped this destination, in order, so a
 	// skipped harness can be dropped without losing an earlier layer.
 	origins []linkOrigin
@@ -100,10 +105,11 @@ type Link struct {
 
 // linkOrigin is one layer's contribution to a link destination.
 type linkOrigin struct {
-	Label     string
-	Source    string
-	Kind      Kind
-	SkillsDir string
+	Label      string
+	Source     string
+	Kind       Kind
+	SkillsDir  string
+	SourceRoot string
 }
 
 // without returns the link with the given layer labels dropped. The last
@@ -129,6 +135,7 @@ func (l Link) without(skip func(label string) bool) (Link, bool) {
 	out.Kind = kept.Kind
 	out.SkillsDir = kept.SkillsDir
 	out.Label = kept.Label
+	out.sourceRoot = kept.SourceRoot
 	return out, true
 }
 
@@ -345,10 +352,10 @@ func (m *Manifest) Resolve(sel Select) (*Resolved, error) {
 	}
 
 	setLink := func(l Link) {
-		origin := linkOrigin{Label: l.Label, Source: l.Source, Kind: l.Kind, SkillsDir: l.SkillsDir}
+		origin := linkOrigin{Label: l.Label, Source: l.Source, Kind: l.Kind, SkillsDir: l.SkillsDir, SourceRoot: l.sourceRoot}
 		if prev, ok := links[l.Dest]; ok {
 			prev.origins = append(prev.origins, origin)
-			prev.Label, prev.Source, prev.Kind, prev.SkillsDir = l.Label, l.Source, l.Kind, l.SkillsDir
+			prev.Label, prev.Source, prev.Kind, prev.SkillsDir, prev.sourceRoot = l.Label, l.Source, l.Kind, l.SkillsDir, l.sourceRoot
 			links[l.Dest] = prev
 			return
 		}
@@ -415,20 +422,20 @@ func (m *Manifest) Resolve(sel Select) (*Resolved, error) {
 		if len(sets) == 0 {
 			continue
 		}
-		names, err := m.expandSkillSets(sets, nil)
+		refs, err := m.expandSkillSets(sets, nil)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", lay.label, err)
 		}
-		for _, name := range names {
-			abs, err := m.skillSource(name)
+		for _, ref := range refs {
+			abs, sourceRoot, err := m.skillSourcePath(ref)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", lay.label, err)
 			}
-			dest := path.Join(skillsDir, name)
+			dest := path.Join(skillsDir, ref.name)
 			if prev, ok := links[dest]; ok && prev.Kind != KindSkill {
-				return nil, fmt.Errorf("%s: skill %q wants destination %q already mapped by %s", lay.label, name, dest, prev.Label)
+				return nil, fmt.Errorf("%s: skill %q wants destination %q already mapped by %s", lay.label, ref.name, dest, prev.Label)
 			}
-			setLink(Link{Dest: dest, Source: abs, Kind: KindSkill, SkillsDir: skillsDir, Label: lay.label})
+			setLink(Link{Dest: dest, Source: abs, Kind: KindSkill, SkillsDir: skillsDir, Label: lay.label, sourceRoot: sourceRoot})
 		}
 	}
 
@@ -694,6 +701,126 @@ func (m *Manifest) sourcePath(rel string) (string, error) {
 	return real, nil
 }
 
+// errSkillMissing marks a skill directory that does not exist inside an
+// otherwise valid skills root.
+var errSkillMissing = errors.New("missing skill directory")
+
+type skillMissingError struct {
+	msg string
+}
+
+func (e *skillMissingError) Error() string        { return e.msg }
+func (e *skillMissingError) Is(target error) bool { return target == errSkillMissing }
+
+// skillRef identifies one skill directory and which root supplies it.
+// An empty source means the local <root>/skills/ directory; a non-empty source
+// names a [skill_sources.<name>] entry.
+type skillRef struct {
+	name   string
+	source string
+}
+
+func skillSourceLabel(source string) string {
+	if source == "" {
+		return "local skills"
+	}
+	return "skill_sources." + source
+}
+
+// skillSourceRoot resolves the directory containing skill subdirectories and
+// the symlink-containment root for one skill source (empty means local skills).
+func (m *Manifest) skillSourceRoot(source string) (logicalDir, containmentRoot string, err error) {
+	if source == "" {
+		return filepath.Join(m.root, "skills"), m.root, nil
+	}
+	ss, ok := m.SkillSources[source]
+	if !ok {
+		return "", "", fmt.Errorf("unknown skill source %q", source)
+	}
+	repoPath := filepath.Join(m.root, SkillSourcesDir, source)
+	realRepo, err := filepath.EvalSymlinks(repoPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", "", fmt.Errorf("skill source %q is not fetched at %s (run 'botfiles fetch')", source, filepath.ToSlash(filepath.Join(m.dir, SkillSourcesDir, source)))
+		}
+		return "", "", fmt.Errorf("skill source %q: %w", source, err)
+	}
+	info, err := os.Stat(realRepo)
+	if err != nil {
+		return "", "", fmt.Errorf("skill source %q: %w", source, err)
+	}
+	if !info.IsDir() {
+		return "", "", fmt.Errorf("skill source %q: %s is not a directory", source, repoPath)
+	}
+	subdir := ss.EffectiveSubdir()
+	if subdir == "." {
+		return repoPath, realRepo, nil
+	}
+	logicalDir = filepath.Join(repoPath, filepath.FromSlash(subdir))
+	realSkills, err := filepath.EvalSymlinks(filepath.Join(realRepo, filepath.FromSlash(subdir)))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", "", fmt.Errorf("skill source %q: subdir %q does not exist in %s", source, subdir, filepath.ToSlash(filepath.Join(m.dir, SkillSourcesDir, source)))
+		}
+		return "", "", fmt.Errorf("skill source %q: subdir %q: %w", source, subdir, err)
+	}
+	inside, err := isInside(realRepo, realSkills)
+	if err != nil {
+		return "", "", err
+	}
+	if !inside {
+		return "", "", fmt.Errorf("skill source %q: subdir %q resolves outside the repository (%s)", source, subdir, realSkills)
+	}
+	sinfo, err := os.Stat(realSkills)
+	if err != nil {
+		return "", "", fmt.Errorf("skill source %q: subdir %q: %w", source, subdir, err)
+	}
+	if !sinfo.IsDir() {
+		return "", "", fmt.Errorf("skill source %q: subdir %q is not a directory", source, subdir)
+	}
+	return logicalDir, realRepo, nil
+}
+
+func (m *Manifest) skillSourcePath(ref skillRef) (linkSource, containmentRoot string, err error) {
+	if err := validateSkillRef(ref.name); err != nil {
+		return "", "", err
+	}
+	if ref.source == "" {
+		abs, err := m.skillSource(ref.name)
+		if err != nil {
+			return "", "", err
+		}
+		return abs, m.root, nil
+	}
+	logicalDir, realRepo, err := m.skillSourceRoot(ref.source)
+	if err != nil {
+		return "", "", err
+	}
+	candidate := filepath.Join(logicalDir, ref.name)
+	info, err := os.Stat(candidate)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", "", &skillMissingError{msg: fmt.Sprintf("skill %q has no directory in %s (%s)", ref.name, skillSourceLabel(ref.source), filepath.ToSlash(candidate))}
+		}
+		return "", "", fmt.Errorf("skill %q in %s: %w", ref.name, skillSourceLabel(ref.source), err)
+	}
+	if !info.IsDir() {
+		return "", "", fmt.Errorf("skill %q in %s: %s is not a directory", ref.name, skillSourceLabel(ref.source), candidate)
+	}
+	realSkill, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return "", "", fmt.Errorf("skill %q in %s: %w", ref.name, skillSourceLabel(ref.source), err)
+	}
+	inside, err := isInside(realRepo, realSkill)
+	if err != nil {
+		return "", "", err
+	}
+	if !inside {
+		return "", "", fmt.Errorf("skill %q in %s resolves outside its repository (%s)", ref.name, skillSourceLabel(ref.source), realSkill)
+	}
+	return candidate, realRepo, nil
+}
+
 func (m *Manifest) skillSource(name string) (string, error) {
 	if err := validateSkillRef(name); err != nil {
 		return "", err
@@ -703,7 +830,7 @@ func (m *Manifest) skillSource(name string) (string, error) {
 	info, err := os.Stat(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return "", fmt.Errorf("skill %q has no directory at %s", name, filepath.ToSlash(filepath.Join(m.dir, "skills", name)))
+			return "", &skillMissingError{msg: fmt.Sprintf("skill %q has no directory at %s", name, filepath.ToSlash(filepath.Join(m.dir, "skills", name)))}
 		}
 		return "", fmt.Errorf("skill %q: %w", name, err)
 	}
@@ -713,28 +840,45 @@ func (m *Manifest) skillSource(name string) (string, error) {
 	return m.sourcePath(rel)
 }
 
-// expandSkillSets resolves a list of set names into skill directory names,
-// following @set references and detecting cycles.
-func (m *Manifest) expandSkillSets(sets []string, stack []string) ([]string, error) {
-	out := make([]string, 0, len(sets))
-	seen := map[string]bool{}
+// expandSkillSets resolves a list of set names into skill references,
+// following @set references, detecting cycles, and rejecting skill-name
+// collisions across different skill sources.
+func (m *Manifest) expandSkillSets(sets []string, stack []string) ([]skillRef, error) {
+	out := make([]skillRef, 0, len(sets))
+	seen := map[string]string{}
 	for _, name := range sets {
-		names, err := m.expandSkillSet(name, stack)
+		refs, err := m.expandSkillSetRefs(name, stack)
 		if err != nil {
 			return nil, err
 		}
-		for _, n := range names {
-			if seen[n] {
+		for _, ref := range refs {
+			if prev, ok := seen[ref.name]; ok {
+				if prev != ref.source {
+					return nil, fmt.Errorf("skill %q conflicts between %s and %s", ref.name, skillSourceLabel(prev), skillSourceLabel(ref.source))
+				}
 				continue
 			}
-			seen[n] = true
-			out = append(out, n)
+			seen[ref.name] = ref.source
+			out = append(out, ref)
 		}
 	}
 	return out, nil
 }
 
+// expandSkillSet resolves one skill set into deduplicated skill names.
 func (m *Manifest) expandSkillSet(name string, stack []string) ([]string, error) {
+	refs, err := m.expandSkillSetRefs(name, stack)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, len(refs))
+	for i, ref := range refs {
+		names[i] = ref.name
+	}
+	return names, nil
+}
+
+func (m *Manifest) expandSkillSetRefs(name string, stack []string) ([]skillRef, error) {
 	for _, s := range stack {
 		if s == name {
 			return nil, fmt.Errorf("skill set cycle: %s -> %s", strings.Join(stack, " -> "), name)
@@ -746,19 +890,19 @@ func (m *Manifest) expandSkillSet(name string, stack []string) ([]string, error)
 	}
 	stack = append(stack, name)
 
-	var names []string
+	var refs []skillRef
 	switch {
 	case len(ss.Names) > 0:
 		for _, ref := range ss.Names {
 			if strings.HasPrefix(ref, "@") {
-				sub, err := m.expandSkillSet(strings.TrimPrefix(ref, "@"), stack)
+				sub, err := m.expandSkillSetRefs(strings.TrimPrefix(ref, "@"), stack)
 				if err != nil {
 					return nil, err
 				}
-				names = append(names, sub...)
+				refs = append(refs, sub...)
 				continue
 			}
-			names = append(names, ref)
+			refs = append(refs, skillRef{name: ref, source: ss.Source})
 		}
 	case ss.File != "":
 		entries, err := m.readSkillSetFile(ss.File)
@@ -767,81 +911,126 @@ func (m *Manifest) expandSkillSet(name string, stack []string) ([]string, error)
 		}
 		for _, ref := range entries {
 			if strings.HasPrefix(ref, "@") {
-				sub, err := m.expandSkillSet(strings.TrimPrefix(ref, "@"), stack)
+				sub, err := m.expandSkillSetRefs(strings.TrimPrefix(ref, "@"), stack)
 				if err != nil {
 					return nil, err
 				}
-				names = append(names, sub...)
+				refs = append(refs, sub...)
 				continue
 			}
-			names = append(names, ref)
+			refs = append(refs, skillRef{name: ref, source: ss.Source})
 		}
 	case len(ss.Include) > 0:
 		expanded, err := m.expandGlobSet(name, ss, stack)
 		if err != nil {
 			return nil, err
 		}
-		names = expanded
+		refs = expanded
 	default:
 		return nil, fmt.Errorf("skill set %q declares no skills", name)
 	}
 
-	deduped := make([]string, 0, len(names))
-	seen := map[string]bool{}
-	for _, n := range names {
-		if n == "" || seen[n] {
+	deduped := make([]skillRef, 0, len(refs))
+	seen := map[string]string{}
+	for _, ref := range refs {
+		if ref.name == "" {
 			continue
 		}
-		seen[n] = true
-		deduped = append(deduped, n)
+		if prev, ok := seen[ref.name]; ok {
+			if prev != ref.source {
+				return nil, fmt.Errorf("skill set %q: skill %q conflicts between %s and %s", name, ref.name, skillSourceLabel(prev), skillSourceLabel(ref.source))
+			}
+			continue
+		}
+		seen[ref.name] = ref.source
+		deduped = append(deduped, ref)
 	}
 	return deduped, nil
 }
 
-func (m *Manifest) expandGlobSet(name string, ss *SkillSet, stack []string) ([]string, error) {
+func (m *Manifest) expandGlobSet(name string, ss *SkillSet, stack []string) ([]skillRef, error) {
 	// Exclusions may name other sets and/or glob patterns.
 	excluded := map[string]bool{}
 	excludePatterns := []string{}
 	for _, ex := range ss.Exclude {
 		if strings.HasPrefix(ex, "@") {
-			names, err := m.expandSkillSet(strings.TrimPrefix(ex, "@"), stack)
+			sub, err := m.expandSkillSetRefs(strings.TrimPrefix(ex, "@"), stack)
 			if err != nil {
 				return nil, fmt.Errorf("skill set %q: exclude: %w", name, err)
 			}
-			for _, n := range names {
-				excluded[n] = true
+			for _, ref := range sub {
+				excluded[ref.name] = true
 			}
 			continue
 		}
 		excludePatterns = append(excludePatterns, ex)
 	}
 
-	candidates := []string{}
-	seen := map[string]bool{}
-	addCandidate := func(n string) {
-		if n == "" || seen[n] {
-			return
+	isExcluded := func(skillName string) (bool, error) {
+		if excluded[skillName] {
+			return true, nil
 		}
-		seen[n] = true
-		candidates = append(candidates, n)
+		for _, pattern := range excludePatterns {
+			ok, err := path.Match(pattern, skillName)
+			if err != nil {
+				return false, fmt.Errorf("skill set %q: bad exclude pattern %q: %w", name, pattern, err)
+			}
+			if ok {
+				return true, nil
+			}
+		}
+		return false, nil
 	}
 
-	skillsRoot := filepath.Join(m.root, "skills")
+	candidates := []skillRef{}
+	seen := map[string]string{}
+	addCandidate := func(ref skillRef) error {
+		if ref.name == "" {
+			return nil
+		}
+		skip, err := isExcluded(ref.name)
+		if err != nil {
+			return err
+		}
+		if skip {
+			return nil
+		}
+		if prev, ok := seen[ref.name]; ok {
+			if prev != ref.source {
+				return fmt.Errorf("skill set %q: skill %q conflicts between %s and %s", name, ref.name, skillSourceLabel(prev), skillSourceLabel(ref.source))
+			}
+			return nil
+		}
+		seen[ref.name] = ref.source
+		candidates = append(candidates, ref)
+		return nil
+	}
+
 	for _, pattern := range ss.Include {
 		if strings.HasPrefix(pattern, "@") {
-			names, err := m.expandSkillSet(strings.TrimPrefix(pattern, "@"), stack)
+			sub, err := m.expandSkillSetRefs(strings.TrimPrefix(pattern, "@"), stack)
 			if err != nil {
 				return nil, fmt.Errorf("skill set %q: include: %w", name, err)
 			}
-			for _, n := range names {
-				addCandidate(n)
+			for _, ref := range sub {
+				if err := addCandidate(ref); err != nil {
+					return nil, err
+				}
 			}
 			continue
+		}
+		skillsRoot, _, err := m.skillSourceRoot(ss.Source)
+		if err != nil {
+			return nil, fmt.Errorf("skill set %q: %w", name, err)
 		}
 		entries, err := os.ReadDir(skillsRoot)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				return nil, fmt.Errorf("skill set %q: no skills directory at %s", name, filepath.ToSlash(filepath.Join(m.dir, "skills")))
+				displayDir := filepath.ToSlash(skillsRoot)
+				if ss.Source == "" {
+					displayDir = filepath.ToSlash(filepath.Join(m.dir, "skills"))
+				}
+				return nil, fmt.Errorf("skill set %q: no skills directory at %s", name, displayDir)
 			}
 			return nil, fmt.Errorf("skill set %q: %w", name, err)
 		}
@@ -857,34 +1046,15 @@ func (m *Manifest) expandGlobSet(name string, ss *SkillSet, stack []string) ([]s
 				return nil, fmt.Errorf("skill set %q: bad pattern %q: %w", name, pattern, err)
 			}
 			if ok {
-				addCandidate(entry.Name())
+				if err := addCandidate(skillRef{name: entry.Name(), source: ss.Source}); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
 
-	names := make([]string, 0, len(candidates))
-	for _, n := range candidates {
-		if excluded[n] {
-			continue
-		}
-		skip := false
-		for _, pattern := range excludePatterns {
-			ok, err := path.Match(pattern, n)
-			if err != nil {
-				return nil, fmt.Errorf("skill set %q: bad exclude pattern %q: %w", name, pattern, err)
-			}
-			if ok {
-				skip = true
-				break
-			}
-		}
-		if skip {
-			continue
-		}
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	return names, nil
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].name < candidates[j].name })
+	return candidates, nil
 }
 
 func (m *Manifest) readSkillSetFile(rel string) ([]string, error) {
