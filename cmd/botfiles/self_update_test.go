@@ -69,8 +69,8 @@ func TestDetectInstallMethod(t *testing.T) {
 	}{
 		{"mise default", "/home/u/.local/share/mise/installs/github-sdougbrown-botfiles/0.3.0/botfiles", "", installMise},
 		{"mise custom dir", "/opt/custom-mise/installs/botfiles/0.3.0/botfiles", "/opt/custom-mise", installMise},
-		{"homebrew cask", "/opt/homebrew/Caskroom/botfiles/0.3.0/botfiles", "", installHomebrew},
-		{"homebrew cellar", "/usr/local/Cellar/botfiles/0.3.0/bin/botfiles", "", installHomebrew},
+		{"homebrew cask", "/opt/homebrew/Caskroom/botfiles/0.3.0/botfiles", "", installHomebrewCask},
+		{"homebrew cellar", "/usr/local/Cellar/botfiles/0.3.0/bin/botfiles", "", installHomebrewFormula},
 		{"system usr bin", "/usr/bin/botfiles", "", installSystemPackage},
 		{"system usr sbin", "/usr/sbin/botfiles", "", installSystemPackage},
 		{"standalone local bin", "/home/u/.local/bin/botfiles", "", installStandalone},
@@ -137,20 +137,32 @@ func TestSelfUpdateMiseAndHomebrewDelegation(t *testing.T) {
 		t.Fatalf("mise dry-run ran=%q stdout=%q", ranName, stdout.String())
 	}
 
-	// Homebrew latest works; pinned version fails closed.
-	brewCfg := &selfUpdateConfig{
+	// Homebrew cask and formula delegate appropriately; pinned version fails closed.
+	brewCaskCfg := &selfUpdateConfig{
 		currentVersion: "v0.3.0",
 		exePath:        "/opt/homebrew/Caskroom/botfiles/0.3.0/botfiles",
 		runCmd:         recorder,
 	}
-	if err := runSelfUpdateWithConfig(nil, brewCfg, &stdout, &stderr); err != nil {
-		t.Fatalf("brew self-update: %v", err)
+	if err := runSelfUpdateWithConfig(nil, brewCaskCfg, &stdout, &stderr); err != nil {
+		t.Fatalf("brew cask self-update: %v", err)
 	}
 	if ranName != "brew" || strings.Join(ranArgs, " ") != "upgrade --cask botfiles" {
-		t.Fatalf("brew ran %s %v", ranName, ranArgs)
+		t.Fatalf("brew cask ran %s %v", ranName, ranArgs)
 	}
-	if err := runSelfUpdateWithConfig([]string{"--version", "0.3.0"}, brewCfg, &stdout, &stderr); err == nil || !strings.Contains(err.Error(), "Homebrew") {
+	if err := runSelfUpdateWithConfig([]string{"--version", "0.3.0"}, brewCaskCfg, &stdout, &stderr); err == nil || !strings.Contains(err.Error(), "Homebrew") {
 		t.Fatalf("brew pinned = %v, want Homebrew error", err)
+	}
+
+	brewFormulaCfg := &selfUpdateConfig{
+		currentVersion: "v0.3.0",
+		exePath:        "/usr/local/Cellar/botfiles/0.3.0/bin/botfiles",
+		runCmd:         recorder,
+	}
+	if err := runSelfUpdateWithConfig(nil, brewFormulaCfg, &stdout, &stderr); err != nil {
+		t.Fatalf("brew formula self-update: %v", err)
+	}
+	if ranName != "brew" || strings.Join(ranArgs, " ") != "upgrade botfiles" {
+		t.Fatalf("brew formula ran %s %v", ranName, ranArgs)
 	}
 
 	// System package refuses self-update.
@@ -174,9 +186,11 @@ func TestSelfUpdateStandaloneFlowAndVerification(t *testing.T) {
 	checksumBody := fmt.Sprintf("%s  %s\n", sha256Hex(archive), archiveName)
 
 	var srvURL string
+	var apiAuthHeader, assetAuthHeader string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/repos/sdougbrown/botfiles/releases/latest", "/repos/sdougbrown/botfiles/releases/tags/v0.4.0":
+			apiAuthHeader = r.Header.Get("Authorization")
 			rel := githubRelease{
 				TagName: "v0.4.0",
 				Assets: []githubAsset{
@@ -186,9 +200,13 @@ func TestSelfUpdateStandaloneFlowAndVerification(t *testing.T) {
 			}
 			_ = json.NewEncoder(w).Encode(rel)
 		case "/dl/" + archiveName:
+			assetAuthHeader = r.Header.Get("Authorization")
 			_, _ = w.Write(archive)
 		case "/dl/checksums.txt":
+			assetAuthHeader = r.Header.Get("Authorization")
 			_, _ = w.Write([]byte(checksumBody))
+		case "/redirect-to-http":
+			http.Redirect(w, r, "http://example.com/evil.tar.gz", http.StatusFound)
 		default:
 			http.NotFound(w, r)
 		}
@@ -197,7 +215,7 @@ func TestSelfUpdateStandaloneFlowAndVerification(t *testing.T) {
 	srvURL = srv.URL
 
 	exePath := filepath.Join(t.TempDir(), "botfiles")
-	if err := os.WriteFile(exePath, []byte("old-binary"), 0o755); err != nil {
+	if err := os.WriteFile(exePath, []byte("old-binary"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 
@@ -208,6 +226,7 @@ func TestSelfUpdateStandaloneFlowAndVerification(t *testing.T) {
 		goarch:         "amd64",
 		apiBase:        srv.URL,
 		httpClient:     srv.Client(),
+		githubToken:    "secret-token",
 	}
 
 	// --check reports availability without modifying binary.
@@ -244,8 +263,14 @@ func TestSelfUpdateStandaloneFlowAndVerification(t *testing.T) {
 		t.Fatalf("replaced binary = %q, %v", string(gotBin), err)
 	}
 	info, err := os.Stat(exePath)
-	if err != nil || info.Mode().Perm()&0o111 == 0 {
-		t.Fatalf("binary mode = %v, %v", info.Mode(), err)
+	if err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("binary mode = %o, want preserved 0700 (%v)", info.Mode().Perm(), err)
+	}
+	if apiAuthHeader != "Bearer secret-token" {
+		t.Errorf("api Authorization = %q, want Bearer token", apiAuthHeader)
+	}
+	if assetAuthHeader != "" {
+		t.Errorf("asset download leaked Authorization header: %q", assetAuthHeader)
 	}
 
 	// Already up to date skips replacement.
@@ -258,6 +283,16 @@ func TestSelfUpdateStandaloneFlowAndVerification(t *testing.T) {
 		t.Fatalf("stdout = %q", stdout.String())
 	}
 
+	// Newer local version does not silently downgrade on latest.
+	cfg.currentVersion = "v0.5.0"
+	stdout.Reset()
+	if err := runSelfUpdateWithConfig(nil, cfg, &stdout, &stderr); err != nil {
+		t.Fatalf("newer version: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "is newer than latest release") {
+		t.Fatalf("stdout = %q", stdout.String())
+	}
+
 	// Checksum mismatch fails closed and preserves existing binary.
 	cfg.currentVersion = "v0.3.0"
 	checksumBody = strings.Repeat("0", 64) + "  " + archiveName + "\n"
@@ -265,15 +300,28 @@ func TestSelfUpdateStandaloneFlowAndVerification(t *testing.T) {
 		t.Fatalf("bad checksum = %v, want checksum mismatch", err)
 	}
 
-	// Reject non-HTTPS download URL when apiBase is HTTPS.
+	// Reject non-HTTPS download URL, untrusted HTTPS host, and redirect to untrusted host.
 	httpsCfg := &selfUpdateConfig{apiBase: defaultGitHubAPIBase}
-	if err := httpsCfg.validateDownloadURL("http://example.com/botfiles.tar.gz"); err == nil {
+	if err := httpsCfg.validateDownloadURL("http://github.com/botfiles.tar.gz"); err == nil {
 		t.Fatal("accepted non-HTTPS download URL with HTTPS apiBase")
 	}
+	if err := httpsCfg.validateDownloadURL("https://evil.example.com/botfiles.tar.gz"); err == nil {
+		t.Fatal("accepted untrusted HTTPS host")
+	}
+	if err := httpsCfg.validateDownloadURL("https://objects.githubusercontent.com/release/botfiles.tar.gz"); err != nil {
+		t.Fatalf("rejected trusted GitHub release host: %v", err)
+	}
+	if _, err := cfg.httpGet(srv.URL+"/redirect-to-http", maxMetadataBytes, false); err == nil {
+		t.Fatal("followed redirect to untrusted non-loopback host")
+	}
 
-	// Reject symlink entry in archive.
+	// Reject symlink entry and empty binary in archive.
 	badTar := buildTestTarGz(t, nil, "botfiles")
 	if _, err := extractBinaryFromTarGz(badTar, "botfiles"); err == nil || !strings.Contains(err.Error(), "not a regular file") {
 		t.Fatalf("symlink tar = %v, want not a regular file", err)
+	}
+	emptyTar := buildTestTarGz(t, map[string][]byte{"./botfiles": {}}, "")
+	if _, err := extractBinaryFromTarGz(emptyTar, "botfiles"); err == nil || !strings.Contains(err.Error(), "is empty") {
+		t.Fatalf("empty binary tar = %v, want is empty", err)
 	}
 }

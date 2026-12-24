@@ -18,6 +18,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -28,18 +29,29 @@ const (
 	defaultGitHubAPIBase = "https://api.github.com"
 	miseToolSpec         = "github:sdougbrown/botfiles"
 
-	maxMetadataBytes = 1 << 20   // 1 MiB
-	maxChecksumBytes = 256 << 10 // 256 KiB
-	maxArchiveBytes  = 64 << 20  // 64 MiB
-	maxBinaryBytes   = 64 << 20  // 64 MiB
+	maxMetadataBytes            = 1 << 20   // 1 MiB
+	maxChecksumBytes            = 256 << 10 // 256 KiB
+	maxArchiveBytes             = 64 << 20  // 64 MiB
+	maxArchiveDecompressedBytes = 256 << 20 // 256 MiB
+	maxBinaryBytes              = 64 << 20  // 64 MiB
+	maxHTTPRedirects            = 10
 )
+
+var allowedReleaseHosts = map[string]bool{
+	"api.github.com":                       true,
+	"github.com":                           true,
+	"objects.githubusercontent.com":        true,
+	"release-assets.githubusercontent.com": true,
+	"uploads.github.com":                   true,
+}
 
 type installMethod int
 
 const (
 	installStandalone installMethod = iota
 	installMise
-	installHomebrew
+	installHomebrewCask
+	installHomebrewFormula
 	installSystemPackage
 )
 
@@ -47,7 +59,9 @@ func (m installMethod) String() string {
 	switch m {
 	case installMise:
 		return "mise"
-	case installHomebrew:
+	case installHomebrewCask:
+		return "homebrew-cask"
+	case installHomebrewFormula:
 		return "homebrew"
 	case installSystemPackage:
 		return "system-package"
@@ -73,8 +87,9 @@ func defaultSelfUpdateConfig() (*selfUpdateConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("locate executable: %w", err)
 	}
-	if real, err := filepath.EvalSymlinks(exe); err == nil {
-		exe = real
+	realExe, err := filepath.EvalSymlinks(exe)
+	if err != nil {
+		return nil, fmt.Errorf("resolve executable %s: %w", exe, err)
 	}
 	token := strings.TrimSpace(os.Getenv("GITHUB_TOKEN"))
 	if token == "" {
@@ -82,7 +97,7 @@ func defaultSelfUpdateConfig() (*selfUpdateConfig, error) {
 	}
 	return &selfUpdateConfig{
 		currentVersion: version,
-		exePath:        exe,
+		exePath:        realExe,
 		miseDataDir:    strings.TrimSpace(os.Getenv("MISE_DATA_DIR")),
 		goos:           runtime.GOOS,
 		goarch:         runtime.GOARCH,
@@ -145,6 +160,10 @@ func runSelfUpdateWithConfig(args []string, cfg *selfUpdateConfig, stdout, stder
 			fmt.Fprintf(stdout, "botfiles %s is up to date (installed via %s)\n", cfg.currentVersion, method)
 			return nil
 		}
+		if target == "latest" && isNewerSemver(cfg.currentVersion, rel.TagName) {
+			fmt.Fprintf(stdout, "botfiles %s is newer than latest release %s (installed via %s)\n", cfg.currentVersion, rel.TagName, method)
+			return nil
+		}
 		fmt.Fprintf(stdout, "botfiles %s -> %s available (installed via %s)\n", cfg.currentVersion, rel.TagName, method)
 		return nil
 	}
@@ -165,11 +184,14 @@ func runSelfUpdateWithConfig(args []string, cfg *selfUpdateConfig, stdout, stder
 		}
 		return nil
 
-	case installHomebrew:
+	case installHomebrewCask, installHomebrewFormula:
 		if target != "latest" {
-			return fmt.Errorf("self-update: botfiles is installed via Homebrew; Homebrew casks only upgrade to latest (omit --version)")
+			return fmt.Errorf("self-update: botfiles is installed via Homebrew; Homebrew upgrades only support latest (omit --version)")
 		}
-		cmdArgs := []string{"upgrade", "--cask", "botfiles"}
+		cmdArgs := []string{"upgrade", "botfiles"}
+		if method == installHomebrewCask {
+			cmdArgs = []string{"upgrade", "--cask", "botfiles"}
+		}
 		if dryRun {
 			fmt.Fprintf(stdout, "would run: brew %s\n", strings.Join(cmdArgs, " "))
 			return nil
@@ -199,8 +221,11 @@ func detectInstallMethod(exePath, miseDataDir string) installMethod {
 	if strings.Contains(slashed, "/mise/installs/") {
 		return installMise
 	}
-	if strings.Contains(slashed, "/Caskroom/botfiles/") || strings.Contains(slashed, "/Cellar/botfiles/") {
-		return installHomebrew
+	if strings.Contains(slashed, "/Caskroom/botfiles/") {
+		return installHomebrewCask
+	}
+	if strings.Contains(slashed, "/Cellar/botfiles/") {
+		return installHomebrewFormula
 	}
 	if slashed == "/usr/bin/botfiles" || slashed == "/usr/sbin/botfiles" {
 		return installSystemPackage
@@ -218,10 +243,10 @@ func isUnderDir(parent, child string) bool {
 
 func normalizeTargetVersion(raw string) (string, error) {
 	v := strings.TrimSpace(raw)
-	if v == "" || v == "latest" {
+	if v == "" || strings.EqualFold(v, "latest") {
 		return "latest", nil
 	}
-	trimmed := strings.TrimPrefix(v, "v")
+	trimmed := strings.TrimPrefix(strings.TrimPrefix(v, "v"), "V")
 	if trimmed == "" || trimmed[0] < '0' || trimmed[0] > '9' {
 		return "", fmt.Errorf("invalid version %q (want e.g. 0.3.0, v0.3.0, or latest)", raw)
 	}
@@ -236,7 +261,46 @@ func normalizeTargetVersion(raw string) (string, error) {
 }
 
 func sameVersion(a, b string) bool {
-	return strings.TrimPrefix(strings.TrimSpace(a), "v") == strings.TrimPrefix(strings.TrimSpace(b), "v")
+	na := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(a), "v"), "V")
+	nb := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(b), "v"), "V")
+	return na == nb
+}
+
+// isNewerSemver reports whether a is strictly greater than b when both parse
+// as plain MAJOR.MINOR.PATCH release versions. Prerelease or non-semver tags
+// return false so explicit pins or prereleases still proceed.
+func isNewerSemver(a, b string) bool {
+	pa, okA := parseCoreSemver(a)
+	pb, okB := parseCoreSemver(b)
+	if !okA || !okB {
+		return false
+	}
+	for i := range pa {
+		if pa[i] != pb[i] {
+			return pa[i] > pb[i]
+		}
+	}
+	return false
+}
+
+func parseCoreSemver(raw string) ([3]int, bool) {
+	var out [3]int
+	v := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(raw), "v"), "V")
+	if strings.ContainsAny(v, "-+") {
+		return out, false
+	}
+	parts := strings.Split(v, ".")
+	if len(parts) != 3 {
+		return out, false
+	}
+	for i, p := range parts {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 0 {
+			return out, false
+		}
+		out[i] = n
+	}
+	return out, true
 }
 
 type githubRelease struct {
@@ -254,7 +318,7 @@ func (c *selfUpdateConfig) fetchRelease(target string) (*githubRelease, error) {
 	if target != "latest" {
 		endpoint = strings.TrimRight(c.apiBase, "/") + "/repos/" + releaseOwner + "/" + releaseRepo + "/releases/tags/" + url.PathEscape(target)
 	}
-	data, err := c.httpGet(endpoint, maxMetadataBytes)
+	data, err := c.httpGet(endpoint, maxMetadataBytes, true)
 	if err != nil {
 		return nil, fmt.Errorf("fetch release metadata: %w", err)
 	}
@@ -277,6 +341,10 @@ func (c *selfUpdateConfig) updateStandalone(target string, dryRun bool, stdout i
 		fmt.Fprintf(stdout, "botfiles %s is already up to date\n", c.currentVersion)
 		return nil
 	}
+	if target == "latest" && isNewerSemver(c.currentVersion, rel.TagName) {
+		fmt.Fprintf(stdout, "botfiles %s is newer than latest release %s; pass --version %s to downgrade\n", c.currentVersion, rel.TagName, rel.TagName)
+		return nil
+	}
 
 	archiveName := fmt.Sprintf("botfiles_%s_%s.tar.gz", c.goos, c.goarch)
 	archiveURL := findAssetURL(rel.Assets, archiveName)
@@ -293,7 +361,7 @@ func (c *selfUpdateConfig) updateStandalone(target string, dryRun bool, stdout i
 		return nil
 	}
 
-	checksumData, err := c.httpGet(checksumsURL, maxChecksumBytes)
+	checksumData, err := c.httpGet(checksumsURL, maxChecksumBytes, false)
 	if err != nil {
 		return fmt.Errorf("self-update: download checksums.txt: %w", err)
 	}
@@ -302,7 +370,7 @@ func (c *selfUpdateConfig) updateStandalone(target string, dryRun bool, stdout i
 		return fmt.Errorf("self-update: %w", err)
 	}
 
-	archiveData, err := c.httpGet(archiveURL, maxArchiveBytes)
+	archiveData, err := c.httpGet(archiveURL, maxArchiveBytes, false)
 	if err != nil {
 		return fmt.Errorf("self-update: download %s: %w", archiveName, err)
 	}
@@ -323,7 +391,7 @@ func (c *selfUpdateConfig) updateStandalone(target string, dryRun bool, stdout i
 	return nil
 }
 
-func (c *selfUpdateConfig) httpGet(rawURL string, maxBytes int64) ([]byte, error) {
+func (c *selfUpdateConfig) httpGet(rawURL string, maxBytes int64, isGitHubAPI bool) ([]byte, error) {
 	if err := c.validateDownloadURL(rawURL); err != nil {
 		return nil, err
 	}
@@ -332,14 +400,30 @@ func (c *selfUpdateConfig) httpGet(rawURL string, maxBytes int64) ([]byte, error
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "botfiles/"+c.currentVersion)
-	req.Header.Set("Accept", "application/vnd.github+json")
-	if c.githubToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.githubToken)
+	if isGitHubAPI {
+		req.Header.Set("Accept", "application/vnd.github+json")
+		if c.githubToken != "" {
+			req.Header.Set("Authorization", "Bearer "+c.githubToken)
+		}
 	}
-	client := c.httpClient
-	if client == nil {
-		client = &http.Client{Timeout: 60 * time.Second}
+
+	baseClient := c.httpClient
+	if baseClient == nil {
+		baseClient = &http.Client{Timeout: 60 * time.Second}
 	}
+	client := *baseClient
+	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if len(via) >= maxHTTPRedirects {
+			return fmt.Errorf("stopped after %d redirects", maxHTTPRedirects)
+		}
+		if err := c.validateDownloadURL(next.URL.String()); err != nil {
+			return err
+		}
+		// Never forward bearer credentials across redirects.
+		next.Header.Del("Authorization")
+		return nil
+	}
+
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -363,14 +447,26 @@ func (c *selfUpdateConfig) validateDownloadURL(rawURL string) error {
 	if err != nil || parsed.Host == "" {
 		return fmt.Errorf("invalid download URL %q", rawURL)
 	}
+	host := strings.ToLower(parsed.Hostname())
 	if parsed.Scheme == "https" {
-		return nil
+		if allowedReleaseHosts[host] {
+			return nil
+		}
+		// Allow an explicitly configured HTTPS test server matching apiBase.
+		if base, err := url.Parse(c.apiBase); err == nil && base.Scheme == "https" && parsed.Host == base.Host && isLoopbackHost(host) {
+			return nil
+		}
+		return fmt.Errorf("refusing download from untrusted host %q", parsed.Host)
 	}
-	// Allow plain HTTP only when tests point apiBase at a local httptest server.
-	if base, err := url.Parse(c.apiBase); err == nil && base.Scheme == "http" && parsed.Scheme == "http" && parsed.Host == base.Host {
+	// Allow plain HTTP only for loopback test servers matching apiBase.
+	if base, err := url.Parse(c.apiBase); err == nil && base.Scheme == "http" && parsed.Scheme == "http" && parsed.Host == base.Host && isLoopbackHost(host) {
 		return nil
 	}
 	return fmt.Errorf("refusing non-HTTPS download URL %q", rawURL)
+}
+
+func isLoopbackHost(host string) bool {
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
 }
 
 func findAssetURL(assets []githubAsset, name string) string {
@@ -388,7 +484,8 @@ func lookupChecksum(data []byte, filename string) (string, error) {
 		if len(fields) != 2 {
 			continue
 		}
-		if fields[1] == filename {
+		name := strings.TrimPrefix(fields[1], "*")
+		if name == filename {
 			hash := strings.ToLower(fields[0])
 			if len(hash) != 64 {
 				return "", fmt.Errorf("invalid sha256 checksum for %s", filename)
@@ -409,7 +506,7 @@ func extractBinaryFromTarGz(archive []byte, wantName string) ([]byte, error) {
 	}
 	defer gz.Close()
 
-	tr := tar.NewReader(gz)
+	tr := tar.NewReader(io.LimitReader(gz, maxArchiveDecompressedBytes))
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -432,12 +529,20 @@ func extractBinaryFromTarGz(archive []byte, wantName string) ([]byte, error) {
 		if int64(len(data)) > maxBinaryBytes {
 			return nil, fmt.Errorf("extracted %q exceeds %d byte limit", wantName, maxBinaryBytes)
 		}
+		if len(data) == 0 {
+			return nil, fmt.Errorf("extracted %q is empty", wantName)
+		}
 		return data, nil
 	}
 	return nil, fmt.Errorf("archive does not contain %q", wantName)
 }
 
 func replaceBinaryAtomic(targetPath string, data []byte) error {
+	perm := os.FileMode(0o755)
+	if info, err := os.Stat(targetPath); err == nil {
+		perm = info.Mode().Perm() | 0o700
+	}
+
 	dir := filepath.Dir(targetPath)
 	tmp, err := os.CreateTemp(dir, ".botfiles-update-*")
 	if err != nil {
@@ -455,7 +560,7 @@ func replaceBinaryAtomic(targetPath string, data []byte) error {
 		_ = tmp.Close()
 		return err
 	}
-	if err := tmp.Chmod(0o755); err != nil {
+	if err := tmp.Chmod(perm); err != nil {
 		_ = tmp.Close()
 		return err
 	}
