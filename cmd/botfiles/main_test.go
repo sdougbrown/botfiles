@@ -388,3 +388,47 @@ func TestCLIInstallUnknownSelectorsFail(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIFetch(t *testing.T) {
+	// Manifest without skill_sources reports cleanly.
+	root := cliFixture(t)
+	stdout, _, err := runCLI(t, "fetch", "--source", root)
+	if err != nil {
+		t.Fatalf("fetch empty: %v", err)
+	}
+	if !strings.Contains(stdout, "no skill sources declared") {
+		t.Errorf("stdout = %q", stdout)
+	}
+
+	// Manifest with a symlinked external source skips it cleanly.
+	devRepo := t.TempDir()
+	skillFile := filepath.Join(devRepo, "skills", "ext", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(skillFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(skillFile, []byte("ext\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manifest := cliManifest + `
+[skill_sources.ext]
+repo = "github:example/ext"
+ref = "main"
+`
+	if err := os.WriteFile(filepath.Join(root, "botfiles.toml"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, ".skill-sources"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(devRepo, filepath.Join(root, ".skill-sources", "ext")); err != nil {
+		t.Fatal(err)
+	}
+
+	stdout, _, err = runCLI(t, "fetch", "--source", root, "ext")
+	if err != nil {
+		t.Fatalf("fetch ext: %v", err)
+	}
+	if !strings.Contains(stdout, "fetched: 0 cloned, 0 updated, 1 skipped") {
+		t.Errorf("stdout = %q", stdout)
+	}
+}

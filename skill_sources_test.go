@@ -1,0 +1,508 @@
+package botfiles
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// initGitSkillRepo creates a local git repository on branch "main" populated
+// with files, commits them, and returns the repo path and initial commit SHA.
+func initGitSkillRepo(t *testing.T, files map[string]string) (string, string) {
+	t.Helper()
+	repo := t.TempDir()
+	mustGit(t, repo, "init", "-b", "main")
+	mustGit(t, repo, "config", "user.email", "test@example.com")
+	mustGit(t, repo, "config", "user.name", "Test")
+	writeFiles(t, repo, files)
+	mustGit(t, repo, "add", ".")
+	mustGit(t, repo, "commit", "-m", "initial")
+	sha := strings.TrimSpace(mustGit(t, repo, "rev-parse", "HEAD"))
+	return repo, sha
+}
+
+func writeFiles(t *testing.T, root string, files map[string]string) {
+	t.Helper()
+	for name, body := range files {
+		full := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", name, err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+}
+
+func mustGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v in %s: %v\n%s", args, dir, err, string(out))
+	}
+	return string(out)
+}
+
+func TestSkillSourcesParseValidation(t *testing.T) {
+	valid := `
+version = 1
+
+[skill_sources.umpire]
+repo = "github:umpire-tools/umpire-skills"
+ref = "main"
+subdir = "skills"
+
+[skill_sources.flat]
+repo = "https://example.com/flat-skills.git"
+subdir = "."
+
+[skill_sets]
+umpire = { source = "umpire", include = ["*"], exclude = ["umpire-blood"] }
+flat = { source = "flat", file = "lists/flat.txt" }
+`
+	m, err := Parse([]byte(valid), "")
+	if err != nil {
+		t.Fatalf("Parse valid: %v", err)
+	}
+	if got := ResolveRepoURL(m.SkillSources["umpire"].Repo); got != "https://github.com/umpire-tools/umpire-skills.git" {
+		t.Errorf("ResolveRepoURL = %q", got)
+	}
+	if got := m.SkillSources["umpire"].EffectiveSubdir(); got != "skills" {
+		t.Errorf("umpire EffectiveSubdir = %q", got)
+	}
+	if got := m.SkillSources["flat"].EffectiveSubdir(); got != "." {
+		t.Errorf("flat EffectiveSubdir = %q", got)
+	}
+
+	invalid := map[string]string{
+		"unknown field":    "version = 1\n[skill_sources.a]\nrepo = \"github:o/r\"\nbogus = 1\n",
+		"empty repo":       "version = 1\n[skill_sources.a]\nrepo = \"\"\n",
+		"dash repo":        "version = 1\n[skill_sources.a]\nrepo = \"--upload-pack=evil\"\n",
+		"bad github slug":  "version = 1\n[skill_sources.a]\nrepo = \"github:onlyone\"\n",
+		"deep github slug": "version = 1\n[skill_sources.a]\nrepo = \"github:a/b/c\"\n",
+		"dash ref":         "version = 1\n[skill_sources.a]\nrepo = \"github:o/r\"\nref = \"-bad\"\n",
+		"space ref":        "version = 1\n[skill_sources.a]\nrepo = \"github:o/r\"\nref = \"main branch\"\n",
+		"escape subdir":    "version = 1\n[skill_sources.a]\nrepo = \"github:o/r\"\nsubdir = \"../skills\"\n",
+		"abs subdir":       "version = 1\n[skill_sources.a]\nrepo = \"github:o/r\"\nsubdir = \"/etc\"\n",
+		"unknown source":   "version = 1\n[skill_sets]\nu = { source = \"missing\", include = [\"*\"] }\n",
+		"source only":      "version = 1\n[skill_sources.a]\nrepo = \"github:o/r\"\n[skill_sets]\nu = { source = \"a\" }\n",
+	}
+	for name, body := range invalid {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Parse([]byte(body), ""); err == nil {
+				t.Fatalf("Parse accepted %s", name)
+			}
+		})
+	}
+}
+
+func TestSkillSourcesOptInAndComposition(t *testing.T) {
+	root := newTree(t, map[string]string{
+		"skills/local-one/SKILL.md":                          "local\n",
+		".skill-sources/umpire/skills/umpire/SKILL.md":       "umpire\n",
+		".skill-sources/umpire/skills/umpire-ts/SKILL.md":    "umpire-ts\n",
+		".skill-sources/umpire/skills/umpire-blood/SKILL.md": "umpire-blood\n",
+		"config/shared.txt":                                  "local-one\n@umpire\n",
+	})
+	m := writeManifest(t, root, `
+version = 1
+
+[skill_sources.umpire]
+repo = "github:umpire-tools/umpire-skills"
+ref = "main"
+
+[skill_sets]
+local-all = { include = ["*"] }
+umpire = { source = "umpire", include = ["*"], exclude = ["umpire-blood"] }
+shared = { file = "config/shared.txt" }
+
+[shared]
+skills_dir = ".agents/skills"
+skill_sets = ["shared"]
+
+[harnesses.claude]
+skills_dir = ".claude/skills"
+skill_sets = ["local-all"]
+`)
+
+	res, err := m.Resolve(Select{Harnesses: []string{"claude"}})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+
+	got := map[string]string{}
+	for _, l := range res.Links {
+		got[l.Dest] = l.Source
+	}
+
+	// Local glob must NOT pull in external skills unless opted in.
+	if _, ok := got[".claude/skills/umpire"]; ok {
+		t.Error("local include=['*'] unexpectedly pulled in external skill")
+	}
+	if _, ok := got[".claude/skills/local-one"]; !ok {
+		t.Error("local include=['*'] missed local-one")
+	}
+
+	// Shared set includes local-one + @umpire (excluding umpire-blood).
+	for _, want := range []string{".agents/skills/local-one", ".agents/skills/umpire", ".agents/skills/umpire-ts"} {
+		if _, ok := got[want]; !ok {
+			t.Errorf("missing expected skill link %q", want)
+		}
+	}
+	if _, ok := got[".agents/skills/umpire-blood"]; ok {
+		t.Error("excluded skill umpire-blood was included")
+	}
+}
+
+func TestSkillSourcesNameCollisionFailsClosed(t *testing.T) {
+	root := newTree(t, map[string]string{
+		"skills/dup/SKILL.md":                    "local\n",
+		".skill-sources/ext/skills/dup/SKILL.md": "external\n",
+	})
+	m := writeManifest(t, root, `
+version = 1
+
+[skill_sources.ext]
+repo = "github:example/ext"
+
+[skill_sets]
+local = ["dup"]
+ext = { source = "ext", include = ["*"] }
+
+[shared]
+skills_dir = ".agents/skills"
+skill_sets = ["local", "ext"]
+`)
+
+	_, err := m.Resolve(Select{})
+	if err == nil || !strings.Contains(err.Error(), "conflicts between") {
+		t.Fatalf("Resolve error = %v, want collision error", err)
+	}
+}
+
+func TestSkillSourcesMissingSourceErrorsWithFetchHint(t *testing.T) {
+	root := newTree(t, map[string]string{
+		"skills/core/SKILL.md": "core\n",
+	})
+	m := writeManifest(t, root, `
+version = 1
+
+[skill_sources.umpire]
+repo = "github:umpire-tools/umpire-skills"
+
+[skill_sets]
+core = ["core"]
+umpire = { source = "umpire", include = ["*"] }
+
+[shared]
+skills_dir = ".agents/skills"
+skill_sets = ["core"]
+
+[variants.umpire]
+skill_sets_add = ["umpire"]
+`)
+
+	// Unselected external source does not block resolving unrelated sets.
+	if _, err := m.Resolve(Select{}); err != nil {
+		t.Fatalf("Resolve without umpire variant failed: %v", err)
+	}
+
+	// Selecting the unfetched source fails closed with a fetch hint.
+	_, err := m.Resolve(Select{Variant: "umpire"})
+	if err == nil || !strings.Contains(err.Error(), "botfiles fetch") {
+		t.Fatalf("Resolve with missing source = %v, want 'botfiles fetch' hint", err)
+	}
+
+	// Check reports the unfetched source as an error.
+	findings := Check(m, CheckOptions{})
+	found := false
+	for _, f := range findings {
+		if f.Level == "error" && f.Where == "skill_sources.umpire" && strings.Contains(f.Message, "botfiles fetch") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("Check findings = %+v, want skill_sources.umpire error", findings)
+	}
+}
+
+func TestSkillSourcesLocalSymlinkLinkCopyPruneAndCheck(t *testing.T) {
+	// Simulate a developer's local checkout outside ~/.botfiles.
+	devRepo := newTree(t, map[string]string{
+		"skills/umpire/SKILL.md":    "live-umpire\n",
+		"skills/umpire-ts/SKILL.md": "live-ts\n",
+		"shared/ref.md":             "shared-ref\n",
+	})
+	// Intra-repo symlink inside a skill must dereference cleanly in copy mode.
+	if err := os.Symlink(filepath.Join(devRepo, "shared", "ref.md"), filepath.Join(devRepo, "skills", "umpire", "ref.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	root := newTree(t, map[string]string{
+		"skills/core/SKILL.md": "core\n",
+	})
+	if err := os.MkdirAll(filepath.Join(root, SkillSourcesDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(devRepo, filepath.Join(root, SkillSourcesDir, "umpire")); err != nil {
+		t.Fatal(err)
+	}
+
+	manifestBody := `
+version = 1
+
+[skill_sources.umpire]
+repo = "github:umpire-tools/umpire-skills"
+ref = "main"
+
+[skill_sets]
+core = ["core"]
+umpire = { source = "umpire", include = ["*"] }
+
+[shared]
+skills_dir = ".agents/skills"
+skill_sets = ["core", "umpire"]
+`
+	m := writeManifest(t, root, manifestBody)
+
+	// Fetch must skip the local symlink without touching devRepo.
+	fres, err := m.Fetch(FetchOptions{})
+	if err != nil {
+		t.Fatalf("Fetch with local symlink: %v", err)
+	}
+	if len(fres.Skipped) != 1 || fres.Skipped[0] != "umpire" {
+		t.Fatalf("Fetch skipped = %v, want [umpire]", fres.Skipped)
+	}
+
+	// Link mode links through .skill-sources/umpire/skills/... so edits stay live.
+	linkHome := t.TempDir()
+	resolved, err := m.Resolve(Select{})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if _, err := resolved.Apply(linkHome, ModeLink, ApplyOptions{}); err != nil {
+		t.Fatalf("Apply link: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(linkHome, ".agents", "skills", "umpire", "SKILL.md"))
+	if err != nil || string(data) != "live-umpire\n" {
+		t.Fatalf("linked skill content = %q, %v", string(data), err)
+	}
+
+	// Check against linkHome must be completely clean.
+	if findings := Check(m, CheckOptions{TargetHome: linkHome}); len(findings) != 0 {
+		t.Fatalf("Check after link install = %+v, want empty", findings)
+	}
+
+	// Copy mode copies real files and dereferences intra-repo symlinks.
+	copyHome := t.TempDir()
+	if _, err := resolved.Apply(copyHome, ModeCopy, ApplyOptions{}); err != nil {
+		t.Fatalf("Apply copy: %v", err)
+	}
+	copiedRef := filepath.Join(copyHome, ".agents", "skills", "umpire", "ref.md")
+	info, err := os.Lstat(copiedRef)
+	if err != nil {
+		t.Fatalf("copied ref missing: %v", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		t.Error("copy mode left symlink instead of dereferencing")
+	}
+	refData, err := os.ReadFile(copiedRef)
+	if err != nil || string(refData) != "shared-ref\n" {
+		t.Fatalf("copied ref = %q, %v", string(refData), err)
+	}
+
+	// Copy mode still rejects symlinks escaping the external repo root.
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outside, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(devRepo, "skills", "umpire-ts", "leak.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolved.Apply(t.TempDir(), ModeCopy, ApplyOptions{}); err == nil || !strings.Contains(err.Error(), "escapes") {
+		t.Fatalf("copy mode allowed escape symlink: %v", err)
+	}
+	_ = os.Remove(filepath.Join(devRepo, "skills", "umpire-ts", "leak.txt"))
+
+	// Manual symlink in ~/.agents/skills pointing elsewhere must NOT be pruned,
+	// while deselected external skill links MUST be pruned (even when chained
+	// through a local symlink checkout).
+	manualTarget := t.TempDir()
+	if err := os.Symlink(manualTarget, filepath.Join(linkHome, ".agents", "skills", "manual")); err != nil {
+		t.Fatal(err)
+	}
+	narrow, err := m.Resolve(Select{SkillSetsOverride: []string{"core"}})
+	if err != nil {
+		t.Fatalf("Resolve narrow: %v", err)
+	}
+	// Check should report the now-stale external links before pruning.
+	findings := Check(m, CheckOptions{TargetHome: linkHome, SkillSetsOverride: []string{"core"}})
+	staleFound := false
+	for _, f := range findings {
+		if f.Level == "warning" && f.Where == ".agents/skills" && strings.Contains(f.Message, "umpire") {
+			staleFound = true
+		}
+	}
+	if !staleFound {
+		t.Fatalf("Check did not flag stale external skill links: %+v", findings)
+	}
+
+	ares, err := narrow.Apply(linkHome, ModeLink, ApplyOptions{})
+	if err != nil {
+		t.Fatalf("Apply narrow: %v", err)
+	}
+	if len(ares.Pruned) != 2 {
+		t.Fatalf("pruned = %v, want umpire and umpire-ts", ares.Pruned)
+	}
+	if _, err := os.Lstat(filepath.Join(linkHome, ".agents", "skills", "manual")); err != nil {
+		t.Errorf("manual symlink was pruned: %v", err)
+	}
+}
+
+func TestFetchCloneUpdateAndRefPinning(t *testing.T) {
+	upstream, sha1 := initGitSkillRepo(t, map[string]string{
+		"skills/alpha/SKILL.md": "v1\n",
+	})
+	mustGit(t, upstream, "tag", "v1.0.0")
+
+	// Commit v2 on main.
+	writeFiles(t, upstream, map[string]string{
+		"skills/alpha/SKILL.md": "v2\n",
+		"skills/beta/SKILL.md":  "beta\n",
+	})
+	mustGit(t, upstream, "add", ".")
+	mustGit(t, upstream, "commit", "-m", "v2")
+
+	root := newTree(t, map[string]string{
+		"skills/core/SKILL.md": "core\n",
+	})
+	m := writeManifest(t, root, `
+version = 1
+
+[skill_sources.by-branch]
+repo = "`+filepath.ToSlash(upstream)+`"
+ref = "main"
+
+[skill_sources.by-tag]
+repo = "`+filepath.ToSlash(upstream)+`"
+ref = "v1.0.0"
+
+[skill_sources.by-sha]
+repo = "`+filepath.ToSlash(upstream)+`"
+ref = "`+sha1+`"
+
+[skill_sets]
+branch-skills = { source = "by-branch", include = ["*"] }
+tag-skills = { source = "by-tag", include = ["*"] }
+sha-skills = { source = "by-sha", include = ["*"] }
+
+[shared]
+skills_dir = ".agents/skills"
+skill_sets = ["branch-skills"]
+`)
+
+	// Dry run must not create .skill-sources.
+	dres, err := m.Fetch(FetchOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("Fetch dry run: %v", err)
+	}
+	if len(dres.Cloned) != 3 {
+		t.Fatalf("dry run cloned = %v, want 3", dres.Cloned)
+	}
+	if _, err := os.Stat(filepath.Join(root, SkillSourcesDir)); !os.IsNotExist(err) {
+		t.Fatalf("dry run created %s", SkillSourcesDir)
+	}
+
+	// Real fetch clones all three.
+	fres, err := m.Fetch(FetchOptions{})
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if len(fres.Cloned) != 3 {
+		t.Fatalf("cloned = %v, want 3", fres.Cloned)
+	}
+
+	// Branch has v2 + beta; tag and sha have v1 only.
+	if data, err := os.ReadFile(filepath.Join(root, SkillSourcesDir, "by-branch", "skills", "alpha", "SKILL.md")); err != nil || string(data) != "v2\n" {
+		t.Fatalf("by-branch alpha = %q, %v", string(data), err)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, SkillSourcesDir, "by-tag", "skills", "alpha", "SKILL.md")); err != nil || string(data) != "v1\n" {
+		t.Fatalf("by-tag alpha = %q, %v", string(data), err)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, SkillSourcesDir, "by-sha", "skills", "alpha", "SKILL.md")); err != nil || string(data) != "v1\n" {
+		t.Fatalf("by-sha alpha = %q, %v", string(data), err)
+	}
+
+	// Push v3 to upstream main; re-fetching by-branch updates cleanly.
+	writeFiles(t, upstream, map[string]string{
+		"skills/alpha/SKILL.md": "v3\n",
+	})
+	mustGit(t, upstream, "add", ".")
+	mustGit(t, upstream, "commit", "-m", "v3")
+
+	ures, err := m.Fetch(FetchOptions{Sources: []string{"by-branch"}})
+	if err != nil {
+		t.Fatalf("Fetch update: %v", err)
+	}
+	if len(ures.Updated) != 1 || ures.Updated[0] != "by-branch" {
+		t.Fatalf("updated = %v, want [by-branch]", ures.Updated)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, SkillSourcesDir, "by-branch", "skills", "alpha", "SKILL.md")); err != nil || string(data) != "v3\n" {
+		t.Fatalf("updated by-branch alpha = %q, %v", string(data), err)
+	}
+}
+
+func TestSkillSourcesSubdirDot(t *testing.T) {
+	upstream, _ := initGitSkillRepo(t, map[string]string{
+		"solo/SKILL.md": "solo\n",
+	})
+	root := newTree(t, map[string]string{})
+	m := writeManifest(t, root, `
+version = 1
+
+[skill_sources.flat]
+repo = "`+filepath.ToSlash(upstream)+`"
+subdir = "."
+
+[skill_sets]
+flat = { source = "flat", include = ["*"] }
+
+[shared]
+skills_dir = ".agents/skills"
+skill_sets = ["flat"]
+`)
+
+	if _, err := m.Fetch(FetchOptions{}); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	res, err := m.Resolve(Select{})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if len(res.Links) != 1 || res.Links[0].Dest != ".agents/skills/solo" {
+		t.Fatalf("links = %+v, want [.agents/skills/solo]", res.Links)
+	}
+}
+
+func TestFetchRejectsUnknownSourceAndNonGitDir(t *testing.T) {
+	root := newTree(t, map[string]string{
+		".skill-sources/occupied/README.md": "not a git repo\n",
+	})
+	m := writeManifest(t, root, `
+version = 1
+
+[skill_sources.occupied]
+repo = "github:example/repo"
+`)
+
+	if _, err := m.Fetch(FetchOptions{Sources: []string{"ghost"}}); err == nil || !strings.Contains(err.Error(), "unknown skill source") {
+		t.Fatalf("Fetch ghost = %v, want unknown skill source", err)
+	}
+	if _, err := m.Fetch(FetchOptions{}); err == nil || !strings.Contains(err.Error(), "not a git repository") {
+		t.Fatalf("Fetch occupied = %v, want non-git error", err)
+	}
+}

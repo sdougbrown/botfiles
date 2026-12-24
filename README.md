@@ -74,6 +74,7 @@ for a container: real files, `0700`/`0600`, no symlinks, no host state.
 | Command | Purpose |
 |---|---|
 | `install` | Resolve the selection and apply it to a target home |
+| `fetch` | Clone or update declared `[skill_sources]` repositories |
 | `status` | Print the saved workstation selection |
 | `check` | Validate the manifest, skills, sources, and installed links |
 | `tools` | Print the merged `mise.toml` for a selection |
@@ -117,10 +118,16 @@ skill_sets = ["core"]
 files = { "rules/AGENTS.md" = ".agents/AGENTS.md" }
 dirs  = { "rules" = ".agents/rules" }
 
+[skill_sources.umpire]
+repo = "github:umpire-tools/umpire-skills"    # or any git URL
+ref = "main"                                  # branch, tag, or commit SHA
+subdir = "skills"                             # default "skills" ("." for repo root)
+
 [skill_sets]
 review = ["review", "blast-radius"]           # inline list
 core   = { file = "skill-sets/core.txt" }     # one name per line, # comments
 work-all = { include = ["*"], exclude = ["@personal", "wip-*"] }
+umpire   = { source = "umpire", include = ["*"] }
 
 [harnesses.claude]
 tools = { "npm:@anthropic-ai/claude-code" = "latest" }
@@ -159,6 +166,7 @@ post_install = ["hooks/register-mcp.sh"]
 | Table | Fields |
 |---|---|
 | `[tools]` | `name = "version"` |
+| `[skill_sources.<name>]` | `repo`, `ref`, `subdir` (default `"skills"`) |
 | `[shared]` | `skills_dir`, `skill_sets`, `files`, `dirs`, `compose` |
 | `[harnesses.<name>]` | `tools`, `skills_dir`, `skill_sets`, `files`, `dirs`, `compose` |
 | `[variants.<name>]` | `tools`, `skill_sets_add`, `files`, `dirs`, `compose` |
@@ -215,8 +223,24 @@ is not installed. Copy mode ignores the gate, so a disposable profile gets
 exactly the harnesses it names.
 
 Inside each managed `skills_dir`, link mode prunes symlinks that point back into
-`<source>/skills/` and are no longer selected. It never removes regular files,
-real directories, or symlinks pointing elsewhere.
+`<source>/skills/` or `<source>/.skill-sources/` and are no longer selected. It
+never removes regular files, real directories, or symlinks pointing elsewhere.
+
+### External skill sources
+
+`[skill_sources.<name>]` declares an external git repository that supplies skill
+directories. `botfiles fetch` clones or updates each repository under
+`<source>/.skill-sources/<name>` (which should be gitignored in your botfiles
+repo), keeping `install`, `check`, and copy mode completely offline. On a
+machine where you already have a local checkout of that repo, symlink
+`<source>/.skill-sources/<name>` to your checkout: `botfiles fetch` skips
+symlinks, `install --link` stays live against your edits, and `install --copy`
+copies the skills with containment checked against that checkout's root.
+
+External sources are opt-in: a skill set without `source` reads local `skills/`
+only. Scope a table-form skill set with `source = "<name>"` (for example
+`umpire = { source = "umpire", include = ["*"] }`) and include it directly or
+via `@umpire`. Name collisions across sources in the same layer fail closed.
 
 ### Copy mode
 

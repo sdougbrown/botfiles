@@ -430,7 +430,11 @@ func (r *Resolved) applyLink(home, dest string, link Link, mode Mode, opts Apply
 				return fmt.Errorf("%s: %w", link.Dest, err)
 			}
 		} else {
-			if err := copyTree(link.Source, dest, r.Manifest.root); err != nil {
+			copyRoot := link.sourceRoot
+			if copyRoot == "" {
+				copyRoot = r.Manifest.root
+			}
+			if err := copyTree(link.Source, dest, copyRoot); err != nil {
 				return fmt.Errorf("%s: %w", link.Dest, err)
 			}
 		}
@@ -469,7 +473,7 @@ func (r *Resolved) applyLink(home, dest string, link Link, mode Mode, opts Apply
 }
 
 // pruneSkills removes orphan symlinks inside one managed skills directory. Only
-// symlinks whose resolved target lies inside <root>/skills are candidates, so
+// symlinks targeting <root>/skills or <root>/.skill-sources are candidates, so
 // regular files, directories, and links elsewhere are never touched.
 func (r *Resolved) pruneSkills(home, skillsDir string, p *Plan, opts ApplyOptions, res *Result) ([]string, error) {
 	target := filepath.Join(home, filepath.FromSlash(skillsDir))
@@ -484,7 +488,7 @@ func (r *Resolved) pruneSkills(home, skillsDir string, p *Plan, opts ApplyOption
 		return nil, fmt.Errorf("prune %s: %w", skillsDir, err)
 	}
 	keep := p.keepSkills[skillsDir]
-	skillsRoot := filepath.Join(r.Manifest.root, "skills")
+	managedRoots := managedSkillRoots(r.Manifest.root)
 	pruned := []string{}
 	for _, entry := range entries {
 		if keep[entry.Name()] {
@@ -494,7 +498,7 @@ func (r *Resolved) pruneSkills(home, skillsDir string, p *Plan, opts ApplyOption
 			continue
 		}
 		full := filepath.Join(target, entry.Name())
-		if !linkTargetsSkills(skillsRoot, target, entry.Name()) {
+		if !linkTargetsManagedSkills(managedRoots, target, entry.Name()) {
 			continue
 		}
 		dest := path.Join(skillsDir, entry.Name())
@@ -512,30 +516,42 @@ func (r *Resolved) pruneSkills(home, skillsDir string, p *Plan, opts ApplyOption
 	return pruned, nil
 }
 
-// linkTargetsSkills reports whether one symlink's target lies inside the
-// botfiles skills tree. A resolvable target is compared after resolution; a
-// dangling link falls back to its literal target, so removing a skill directory
-// still lets its link be pruned.
-func linkTargetsSkills(skillsRoot, linkDir, name string) bool {
+func managedSkillRoots(manifestRoot string) []string {
+	return []string{
+		filepath.Join(manifestRoot, "skills"),
+		filepath.Join(manifestRoot, SkillSourcesDir),
+	}
+}
+
+// linkTargetsManagedSkills reports whether one symlink's target lies inside a
+// botfiles-managed skills tree (<root>/skills or <root>/.skill-sources). Both
+// the literal target and the resolved target are checked so dangling links and
+// links chained through a local skill-source symlink are still recognized.
+func linkTargetsManagedSkills(roots []string, linkDir, name string) bool {
 	full := filepath.Join(linkDir, name)
 	info, err := os.Lstat(full)
 	if err != nil || info.Mode()&os.ModeSymlink == 0 {
 		return false
 	}
+	if raw, err := os.Readlink(full); err == nil {
+		if !filepath.IsAbs(raw) {
+			raw = filepath.Join(linkDir, raw)
+		}
+		raw = filepath.Clean(raw)
+		for _, root := range roots {
+			if inside, _ := isInside(root, raw); inside {
+				return true
+			}
+		}
+	}
 	if real, err := filepath.EvalSymlinks(full); err == nil {
-		inside, _ := isInside(skillsRoot, real)
-		return inside
+		for _, root := range roots {
+			if inside, _ := isInside(root, real); inside {
+				return true
+			}
+		}
 	}
-	raw, err := os.Readlink(full)
-	if err != nil {
-		return false
-	}
-	if !filepath.IsAbs(raw) {
-		raw = filepath.Join(linkDir, raw)
-	}
-	raw = filepath.Clean(raw)
-	inside, _ := isInside(skillsRoot, raw)
-	return inside
+	return false
 }
 
 // ensureDestParent creates the destination's parent directories inside home.

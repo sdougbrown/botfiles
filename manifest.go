@@ -29,18 +29,40 @@ const ManifestName = "botfiles.toml"
 // ManifestVersion is the only botfiles.toml schema version this package reads.
 const ManifestVersion = 1
 
+// SkillSourcesDir is the directory inside a botfiles root where external skill
+// repositories are materialized by Fetch (or symlinked to a local checkout).
+const SkillSourcesDir = ".skill-sources"
+
 // Manifest is a parsed botfiles.toml.
 type Manifest struct {
-	Version     int                  `toml:"version"`
-	Tools       map[string]string    `toml:"tools"`
-	Shared      Layer                `toml:"shared"`
-	SkillSets   map[string]*SkillSet `toml:"skill_sets"`
-	Harnesses   map[string]*Harness  `toml:"harnesses"`
-	Variants    map[string]*Variant  `toml:"variants"`
-	Workstation *Workstation         `toml:"workstation"`
+	Version      int                     `toml:"version"`
+	Tools        map[string]string       `toml:"tools"`
+	Shared       Layer                   `toml:"shared"`
+	SkillSources map[string]*SkillSource `toml:"skill_sources"`
+	SkillSets    map[string]*SkillSet    `toml:"skill_sets"`
+	Harnesses    map[string]*Harness     `toml:"harnesses"`
+	Variants     map[string]*Variant     `toml:"variants"`
+	Workstation  *Workstation            `toml:"workstation"`
 
 	dir  string // directory handed to Load, absolute
 	root string // directory with symlinks resolved; all sources live below it
+}
+
+// SkillSource is one [skill_sources.<name>] table: an external git repository
+// supplying skills under Subdir (default "skills").
+type SkillSource struct {
+	Repo   string `toml:"repo"`
+	Ref    string `toml:"ref"`
+	Subdir string `toml:"subdir"`
+}
+
+// EffectiveSubdir returns the repository-relative skills directory, defaulting
+// to "skills" when Subdir is empty.
+func (s *SkillSource) EffectiveSubdir() string {
+	if s == nil || s.Subdir == "" {
+		return "skills"
+	}
+	return s.Subdir
 }
 
 // Layer holds the fields shared by [shared] and [harnesses.<name>].
@@ -99,8 +121,11 @@ type ComposeSpec struct {
 
 // SkillSet is one [skill_sets] entry. Exactly one of the three shapes is set:
 // an inline list of names, a File of one skill per line, or Include/Exclude
-// globs (with @name references to other sets).
+// globs (with @name references to other sets). Source optionally scopes a
+// table-form skill set to one declared [skill_sources.<name>] instead of local
+// skills/.
 type SkillSet struct {
+	Source  string
 	Names   []string
 	File    string
 	Include []string
@@ -108,6 +133,7 @@ type SkillSet struct {
 }
 
 type skillSetBody struct {
+	Source  string   `toml:"source"`
 	File    string   `toml:"file"`
 	Include []string `toml:"include"`
 	Exclude []string `toml:"exclude"`
@@ -163,12 +189,14 @@ func (s *SkillSet) assign(b skillSetBody) error {
 		if len(b.Include) > 0 || len(b.Exclude) > 0 {
 			return errors.New("skill set declares both file and include/exclude")
 		}
+		s.Source = b.Source
 		s.File = b.File
 		return nil
 	case len(b.Include) > 0 || len(b.Exclude) > 0:
 		if len(b.Include) == 0 {
 			return errors.New("skill set with exclude needs a non-empty include list")
 		}
+		s.Source = b.Source
 		s.Include = b.Include
 		s.Exclude = b.Exclude
 		return nil
@@ -241,6 +269,9 @@ func (m *Manifest) VariantNames() []string { return sortedKeys(m.Variants) }
 // SkillSetNames lists the declared skill sets in sorted order.
 func (m *Manifest) SkillSetNames() []string { return sortedKeys(m.SkillSets) }
 
+// SkillSourceNames lists the declared skill sources in sorted order.
+func (m *Manifest) SkillSourceNames() []string { return sortedKeys(m.SkillSources) }
+
 func (m *Manifest) validate() error {
 	if m.Version != ManifestVersion {
 		if m.Version == 0 {
@@ -297,6 +328,18 @@ func (m *Manifest) validate() error {
 			return err
 		}
 	}
+	for _, name := range m.SkillSourceNames() {
+		src := m.SkillSources[name]
+		if err := validateSkillSourceName(name); err != nil {
+			return err
+		}
+		if src == nil {
+			return fmt.Errorf("skill_sources.%s is empty", name)
+		}
+		if err := src.validate(name); err != nil {
+			return err
+		}
+	}
 	for _, name := range m.SkillSetNames() {
 		ss := m.SkillSets[name]
 		if strings.TrimSpace(name) == "" {
@@ -307,6 +350,11 @@ func (m *Manifest) validate() error {
 		}
 		if err := ss.validate(name); err != nil {
 			return err
+		}
+		if ss.Source != "" {
+			if _, ok := m.SkillSources[ss.Source]; !ok {
+				return fmt.Errorf("skill_sets.%s: unknown skill source %q (declared: %s)", name, ss.Source, strings.Join(m.SkillSourceNames(), ", "))
+			}
 		}
 	}
 	return nil
@@ -495,6 +543,77 @@ func validateTool(tool, version string) error {
 		if r < 0x20 || r == 0x7f {
 			return fmt.Errorf("tools[%q]: contains a control character", tool)
 		}
+	}
+	return nil
+}
+
+func (s *SkillSource) validate(name string) error {
+	label := "skill_sources." + name
+	if err := validateRepo(s.Repo); err != nil {
+		return fmt.Errorf("%s: repo: %w", label, err)
+	}
+	if s.Ref != "" {
+		if err := validateGitRef(s.Ref); err != nil {
+			return fmt.Errorf("%s: ref: %w", label, err)
+		}
+	}
+	if s.Subdir != "" && s.Subdir != "." {
+		if err := validateSourcePath(s.Subdir); err != nil {
+			return fmt.Errorf("%s: subdir: %w", label, err)
+		}
+	}
+	return nil
+}
+
+func validateSkillSourceName(name string) error {
+	if err := validateName("skill source", name); err != nil {
+		return err
+	}
+	if err := validateSkillRef(name); err != nil {
+		return fmt.Errorf("skill source %q: %w", name, err)
+	}
+	if strings.HasPrefix(name, "-") || strings.ContainsAny(name, " \t") {
+		return fmt.Errorf("skill source name %q must not start with '-' or contain whitespace", name)
+	}
+	return nil
+}
+
+func validateRepo(repo string) error {
+	if strings.TrimSpace(repo) == "" {
+		return errors.New("repo is empty")
+	}
+	if !utf8.ValidString(repo) {
+		return fmt.Errorf("%q is not valid UTF-8", repo)
+	}
+	for _, r := range repo {
+		if r <= 0x20 || r == 0x7f {
+			return fmt.Errorf("%q contains whitespace or a control character", repo)
+		}
+	}
+	if strings.HasPrefix(repo, "-") {
+		return fmt.Errorf("%q must not start with '-'", repo)
+	}
+	if strings.HasPrefix(repo, "github:") {
+		slug := strings.TrimPrefix(repo, "github:")
+		parts := strings.Split(slug, "/")
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" || parts[0] == "." || parts[0] == ".." || parts[1] == "." || parts[1] == ".." {
+			return fmt.Errorf("%q must be github:<owner>/<repo>", repo)
+		}
+	}
+	return nil
+}
+
+func validateGitRef(ref string) error {
+	if !utf8.ValidString(ref) {
+		return fmt.Errorf("%q is not valid UTF-8", ref)
+	}
+	for _, r := range ref {
+		if r <= 0x20 || r == 0x7f {
+			return fmt.Errorf("%q contains whitespace or a control character", ref)
+		}
+	}
+	if strings.HasPrefix(ref, "-") {
+		return fmt.Errorf("%q must not start with '-'", ref)
 	}
 	return nil
 }
