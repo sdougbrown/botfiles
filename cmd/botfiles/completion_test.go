@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"flag"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -108,6 +109,41 @@ ref = "main"
 		t.Fatalf("__complete via state = (%q, %v), want umpire", stdout, err)
 	}
 
+	// Leading "~" and "~/..." expand consistently in __complete and install.
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	tildeSub := filepath.Join(fakeHome, "root")
+	for _, dir := range []string{fakeHome, tildeSub} {
+		if err := os.MkdirAll(filepath.Join(dir, "rules"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "rules", "AGENTS.md"), []byte("# a\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dir, "skills", "core"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "skills", "core", "SKILL.md"), []byte("c\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "botfiles.toml"), []byte(cliManifest), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out, _, err := runCLI(t, "__complete", "--source", "~/root", "harnesses"); err != nil || out != "claude\npoo\n" {
+		t.Fatalf("__complete --source ~/root = (%q, %v), want claude/poo", out, err)
+	}
+	if out, _, err := runCLI(t, "__complete", "--source", "~", "harnesses"); err != nil || out != "claude\npoo\n" {
+		t.Fatalf("__complete --source ~ = (%q, %v), want claude/poo", out, err)
+	}
+	if _, _, err := runCLI(t, "install", "--source", "~/root", "--harnesses", "poo",
+		"--copy", "--target", "~/sandbox"); err != nil {
+		t.Fatalf("install --source ~/root --target ~/sandbox failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(fakeHome, "sandbox", ".agents", "AGENTS.md")); err != nil {
+		t.Fatalf("install --target ~/sandbox did not expand tilde: %v", err)
+	}
+
 	// Missing manifest or unknown kind exits cleanly with empty output.
 	for _, args := range [][]string{
 		{"__complete", "--source", t.TempDir(), "harnesses"},
@@ -128,6 +164,46 @@ func TestCompletionCommandsMatchUsage(t *testing.T) {
 	}
 }
 
+func TestCompletionFlagsMatchFlagSets(t *testing.T) {
+	usedHints := map[string]bool{}
+	for _, cmd := range cliCommands {
+		fs := commandFlagSet(cmd.name)
+		if fs == nil {
+			if len(cmd.flags) != 0 {
+				t.Errorf("command %q has completion flags but no FlagSet", cmd.name)
+			}
+			continue
+		}
+		got := map[string]string{}
+		for _, fl := range cmd.flags {
+			got[fl.name] = fl.desc
+			if _, ok := flagCompletionHints[fl.name]; ok {
+				usedHints[fl.name] = true
+			}
+		}
+		count := 0
+		fs.VisitAll(func(fl *flag.Flag) {
+			count++
+			desc, ok := got[fl.Name]
+			if !ok {
+				t.Errorf("command %q missing completion flag --%s", cmd.name, fl.Name)
+				return
+			}
+			if desc != fl.Usage {
+				t.Errorf("command %q flag --%s desc = %q, want %q", cmd.name, fl.Name, desc, fl.Usage)
+			}
+		})
+		if len(cmd.flags) != count {
+			t.Errorf("command %q completion flags len = %d, FlagSet has %d", cmd.name, len(cmd.flags), count)
+		}
+	}
+	for name := range flagCompletionHints {
+		if !usedHints[name] {
+			t.Errorf("stale flagCompletionHints entry %q matches no command flag", name)
+		}
+	}
+}
+
 func TestBashCompletionFunctionalCases(t *testing.T) {
 	bashBin, err := exec.LookPath("bash")
 	if err != nil {
@@ -135,29 +211,109 @@ func TestBashCompletionFunctionalCases(t *testing.T) {
 	}
 	script := renderBashCompletion()
 
-	// Exercise split '=' (--source = /root --harnesses = claude,p), --version,
-	// and completion shell positional arg without requiring a real botfiles binary.
+	tmpDir := t.TempDir()
+	subDir := filepath.Join(tmpDir, "my target")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(tmpDir, "state file.json")
+	if err := os.WriteFile(statePath, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	harness := script + `
 botfiles() {
-  if [[ "$1" == "__complete" && "$2" == "--source" && "$3" == "/tmp/my root" && "$4" == "harnesses" ]]; then
-    printf '%s\n' claude codex poo
-  fi
+  if [[ "$1" != "__complete" ]]; then return 1; fi
+  shift
+  local src=""
+  while [[ $# -gt 1 ]]; do
+    if [[ "$1" == "--source" ]]; then
+      src="$2"
+      shift 2
+    elif [[ "$1" == "--state-file" ]]; then
+      shift 2
+    else
+      shift
+    fi
+  done
+  case "$1" in
+    harnesses)
+      [[ "$src" == "/tmp/my root" ]] && printf '%s\n' claude codex poo
+      ;;
+    variants)
+      printf '%s\n' hybrid work
+      ;;
+    skill-sets)
+      printf '%s\n' core review umpire
+      ;;
+    skill-sources)
+      printf '%s\n' umpire
+      ;;
+  esac
 }
 
-COMP_WORDS=(botfiles install --source = "/tmp/my root" --harnesses = "claude,p")
-COMP_CWORD=7
+# 1. Top-level command completion (COMP_CWORD=1)
+COMP_WORDS=(botfiles "")
+COMP_CWORD=1
 _botfiles_completions
-printf 'split=%s\n' "${COMPREPLY[*]}"
+printf 'cmds=%s\n' "${COMPREPLY[*]}"
 
-COMP_WORDS=(botfiles self-update --version "")
-COMP_CWORD=3
+# 2. completion shell enum (COMP_CWORD=2) and arg 3 negative
+COMP_WORDS=(botfiles completion "")
+COMP_CWORD=2
 _botfiles_completions
-printf 'ver=%s\n' "${COMPREPLY[*]}"
+printf 'comp2=%s\n' "${COMPREPLY[*]}"
 
 COMP_WORDS=(botfiles completion zsh "")
 COMP_CWORD=3
 _botfiles_completions
 printf 'comp3=%s\n' "${COMPREPLY[*]}"
+
+# 3. Split '=' (--source = /root --harnesses = claude,p)
+COMP_WORDS=(botfiles install --source = "/tmp/my root" --harnesses = "claude,p")
+COMP_CWORD=7
+_botfiles_completions
+printf 'split=%s\n' "${COMPREPLY[*]}"
+
+# 4. Single-token --flag=val (--source=/root --harnesses=claude,p)
+COMP_WORDS=(botfiles install "--source=/tmp/my root" "--harnesses=claude,p")
+COMP_CWORD=3
+_botfiles_completions
+printf 'unsplit=%s\n' "${COMPREPLY[*]}"
+
+# 5. Non-comma --variant and comma --skill-sets
+COMP_WORDS=(botfiles install --variant "w")
+COMP_CWORD=3
+_botfiles_completions
+printf 'variant=%s\n' "${COMPREPLY[*]}"
+
+COMP_WORDS=(botfiles install --skill-sets "core,u")
+COMP_CWORD=3
+_botfiles_completions
+printf 'skillsets=%s\n' "${COMPREPLY[*]}"
+
+# 6. Path completions (--target dir and --state-file file, with spaces)
+COMP_WORDS=(botfiles install --target "` + tmpDir + `/my")
+COMP_CWORD=3
+_botfiles_completions
+printf 'target=%s\n' "${COMPREPLY[0]}"
+
+COMP_WORDS=(botfiles status --state-file "` + tmpDir + `/state")
+COMP_CWORD=3
+_botfiles_completions
+printf 'statefile=%s\n' "${COMPREPLY[0]}"
+
+# 7. fetch positional skill-sources completion
+COMP_WORDS=(botfiles fetch "")
+COMP_CWORD=2
+_botfiles_completions
+printf 'fetcharg=%s\n' "${COMPREPLY[*]}"
+
+# 8. self-update --version yields empty (no flag suggestions)
+COMP_WORDS=(botfiles self-update --version "")
+COMP_CWORD=3
+_botfiles_completions
+printf 'ver=%s\n' "${COMPREPLY[*]}"
 `
 	cmd := exec.Command(bashBin, "-c", harness)
 	out, err := cmd.CombinedOutput()
@@ -165,13 +321,21 @@ printf 'comp3=%s\n' "${COMPREPLY[*]}"
 		t.Fatalf("bash harness failed: %v\n%s", err, string(out))
 	}
 	got := string(out)
-	if !strings.Contains(got, "split=claude,poo\n") {
-		t.Errorf("split '=' completion failed:\n%s", got)
-	}
-	if !strings.Contains(got, "ver=\n") {
-		t.Errorf("--version should not suggest flag names:\n%s", got)
-	}
-	if !strings.Contains(got, "comp3=\n") {
-		t.Errorf("completion arg 3 should be empty:\n%s", got)
+	for _, want := range []string{
+		"cmds=install fetch status check tools self-update completion version\n",
+		"comp2=zsh bash fish\n",
+		"comp3=\n",
+		"split=claude,poo\n",
+		"unsplit=--harnesses=claude,poo\n",
+		"variant=work\n",
+		"skillsets=core,umpire\n",
+		"target=" + subDir + "\n",
+		"statefile=" + statePath + "\n",
+		"fetcharg=umpire\n",
+		"ver=\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("bash completion output missing %q:\n%s", want, got)
+		}
 	}
 }

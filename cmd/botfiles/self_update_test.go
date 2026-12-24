@@ -187,9 +187,13 @@ func TestSelfUpdateStandaloneFlowAndVerification(t *testing.T) {
 
 	var srvURL string
 	var apiAuthHeader, assetAuthHeader string
+	var tagsRouteHits int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/repos/sdougbrown/botfiles/releases/latest", "/repos/sdougbrown/botfiles/releases/tags/v0.4.0":
+			if r.URL.Path == "/repos/sdougbrown/botfiles/releases/tags/v0.4.0" {
+				tagsRouteHits++
+			}
 			apiAuthHeader = r.Header.Get("Authorization")
 			rel := githubRelease{
 				TagName: "v0.4.0",
@@ -293,6 +297,25 @@ func TestSelfUpdateStandaloneFlowAndVerification(t *testing.T) {
 		t.Fatalf("stdout = %q", stdout.String())
 	}
 
+	// Explicit --version pin hits the tags endpoint and allows downgrading from v0.5.0.
+	stdout.Reset()
+	if err := runSelfUpdateWithConfig([]string{"--check", "--version", "v0.4.0"}, cfg, &stdout, &stderr); err != nil {
+		t.Fatalf("pinned check: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "v0.5.0 -> v0.4.0 available") {
+		t.Fatalf("pinned check stdout = %q", stdout.String())
+	}
+	stdout.Reset()
+	if err := runSelfUpdateWithConfig([]string{"--version", "0.4.0"}, cfg, &stdout, &stderr); err != nil {
+		t.Fatalf("pinned update: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "updated botfiles v0.5.0 -> v0.4.0") {
+		t.Fatalf("pinned update stdout = %q", stdout.String())
+	}
+	if tagsRouteHits < 2 {
+		t.Errorf("tagsRouteHits = %d, want >= 2", tagsRouteHits)
+	}
+
 	// Checksum mismatch fails closed and preserves existing binary.
 	cfg.currentVersion = "v0.3.0"
 	checksumBody = strings.Repeat("0", 64) + "  " + archiveName + "\n"
@@ -323,5 +346,28 @@ func TestSelfUpdateStandaloneFlowAndVerification(t *testing.T) {
 	emptyTar := buildTestTarGz(t, map[string][]byte{"./botfiles": {}}, "")
 	if _, err := extractBinaryFromTarGz(emptyTar, "botfiles"); err == nil || !strings.Contains(err.Error(), "is empty") {
 		t.Fatalf("empty binary tar = %v, want is empty", err)
+	}
+}
+
+func TestEvaluateRelease(t *testing.T) {
+	rel := &githubRelease{TagName: "v0.4.0"}
+	cases := []struct {
+		name    string
+		current string
+		target  string
+		want    releaseVerdict
+	}{
+		{"equal version", "0.4.0", "latest", verdictUpToDate},
+		{"equal with v prefix", "v0.4.0", "v0.4.0", verdictUpToDate},
+		{"older on latest", "v0.3.0", "latest", verdictUpdateAvailable},
+		{"newer on latest", "v0.5.0", "latest", verdictNewerLocal},
+		{"newer on explicit pin", "v0.5.0", "v0.4.0", verdictUpdateAvailable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := evaluateRelease(tc.current, tc.target, rel); got != tc.want {
+				t.Errorf("evaluateRelease(%q, %q, %q) = %v, want %v", tc.current, tc.target, rel.TagName, got, tc.want)
+			}
+		})
 	}
 }

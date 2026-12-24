@@ -1,10 +1,9 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/sdougbrown/botfiles"
@@ -37,86 +36,120 @@ type completionCmd struct {
 	argEnums []string // optional static enum choices for positional args
 }
 
-// cliCommands is the single source of truth for shell completion scripts.
-var cliCommands = []completionCmd{
-	{
-		name: "install",
-		desc: "Install the selected layers into a target home",
-		flags: []completionFlag{
-			{name: "source", desc: "Botfiles directory containing botfiles.toml", kind: flagDir},
-			{name: "harnesses", desc: "Comma-separated harnesses, applied in order", kind: flagHarnesses, comma: true},
-			{name: "skill-sets", desc: "Comma-separated skill sets overriding every layer", kind: flagSkillSets, comma: true},
-			{name: "variant", desc: "Single variant to apply last", kind: flagVariants},
-			{name: "variants", desc: "Comma-separated variants applied in order", kind: flagVariants, comma: true},
-			{name: "link", desc: "Symlink into the target home (default)", kind: flagBool},
-			{name: "copy", desc: "Copy into the target home (disposable, stateless)", kind: flagBool},
-			{name: "target", desc: "Target home directory", kind: flagDir},
-			{name: "state-file", desc: "Workstation state file", kind: flagFile},
-			{name: "dry-run", desc: "Report actions without writing", kind: flagBool},
-			{name: "quiet", desc: "Suppress per-action output", kind: flagBool},
-			{name: "no-hooks", desc: "Skip [workstation] post_install scripts", kind: flagBool},
-		},
-	},
-	{
-		name:    "fetch",
-		desc:    "Clone or update declared [skill_sources] repos",
-		argKind: "skill-sources",
-		flags: []completionFlag{
-			{name: "source", desc: "Botfiles directory containing botfiles.toml", kind: flagDir},
-			{name: "state-file", desc: "Workstation state file", kind: flagFile},
-			{name: "dry-run", desc: "Report actions without cloning or updating", kind: flagBool},
-			{name: "quiet", desc: "Suppress per-source output", kind: flagBool},
-		},
-	},
-	{
-		name: "status",
-		desc: "Print the saved workstation selection",
-		flags: []completionFlag{
-			{name: "state-file", desc: "Workstation state file", kind: flagFile},
-		},
-	},
-	{
-		name: "check",
-		desc: "Validate the manifest, skills, and installed links",
-		flags: []completionFlag{
-			{name: "source", desc: "Botfiles directory containing botfiles.toml", kind: flagDir},
-			{name: "target", desc: "Target home to verify installed links in", kind: flagDir},
-			{name: "state-file", desc: "Workstation state file to validate", kind: flagFile},
-			{name: "variant", desc: "Single variant to check", kind: flagVariants},
-			{name: "variants", desc: "Comma-separated variants to check, in order", kind: flagVariants, comma: true},
-			{name: "harnesses", desc: "Comma-separated harnesses to check", kind: flagHarnesses, comma: true},
-			{name: "skill-sets", desc: "Comma-separated skill sets overriding every layer", kind: flagSkillSets, comma: true},
-		},
-	},
-	{
-		name: "tools",
-		desc: "Print the merged mise.toml for a selection",
-		flags: []completionFlag{
-			{name: "source", desc: "Botfiles directory containing botfiles.toml", kind: flagDir},
-			{name: "variant", desc: "Single variant whose tools to merge", kind: flagVariants},
-			{name: "variants", desc: "Comma-separated variants whose tools to merge", kind: flagVariants, comma: true},
-			{name: "harnesses", desc: "Comma-separated harnesses whose tools to merge", kind: flagHarnesses, comma: true},
-		},
-	},
-	{
-		name: "self-update",
-		desc: "Update the botfiles CLI binary",
-		flags: []completionFlag{
-			{name: "version", desc: "Target version (e.g. 0.3.0 or latest)", kind: flagString},
-			{name: "check", desc: "Check whether a newer version is available", kind: flagBool},
-			{name: "dry-run", desc: "Report the upgrade without modifying anything", kind: flagBool},
-		},
-	},
-	{
-		name:     "completion",
-		desc:     "Generate shell completion script (zsh, bash, fish)",
-		argEnums: []string{"zsh", "bash", "fish"},
-	},
-	{
-		name: "version",
-		desc: "Print the CLI version",
-	},
+type flagCompletionMeta struct {
+	kind  flagValueKind
+	comma bool
 }
+
+// flagCompletionHints supplies value-completion metadata for non-boolean flags.
+// Flag names and usage strings are derived directly from each command's
+// flag.FlagSet so completion scripts cannot drift from the CLI parser.
+var flagCompletionHints = map[string]flagCompletionMeta{
+	"source":     {kind: flagDir},
+	"target":     {kind: flagDir},
+	"state-file": {kind: flagFile},
+	"harnesses":  {kind: flagHarnesses, comma: true},
+	"skill-sets": {kind: flagSkillSets, comma: true},
+	"variant":    {kind: flagVariants},
+	"variants":   {kind: flagVariants, comma: true},
+	"version":    {kind: flagString},
+}
+
+func completionFlagsFromSet(fs *flag.FlagSet) []completionFlag {
+	if fs == nil {
+		return nil
+	}
+	var out []completionFlag
+	fs.VisitAll(func(fl *flag.Flag) {
+		cf := completionFlag{
+			name: fl.Name,
+			desc: fl.Usage,
+			kind: flagBool,
+		}
+		if meta, ok := flagCompletionHints[fl.Name]; ok {
+			cf.kind = meta.kind
+			cf.comma = meta.comma
+		} else if bf, ok := fl.Value.(interface{ IsBoolFlag() bool }); !ok || !bf.IsBoolFlag() {
+			cf.kind = flagString
+		}
+		out = append(out, cf)
+	})
+	return out
+}
+
+func commandFlagSet(name string) *flag.FlagSet {
+	switch name {
+	case "install":
+		fs, _ := newInstallFlagSet(io.Discard)
+		return fs
+	case "fetch":
+		fs, _ := newFetchFlagSet(io.Discard)
+		return fs
+	case "status":
+		fs, _ := newStatusFlagSet(io.Discard)
+		return fs
+	case "check":
+		fs, _ := newCheckFlagSet(io.Discard)
+		return fs
+	case "tools":
+		fs, _ := newToolsFlagSet(io.Discard)
+		return fs
+	case "self-update":
+		fs, _ := newSelfUpdateFlagSet(io.Discard)
+		return fs
+	default:
+		return nil
+	}
+}
+
+// cliCommands builds the completion command table using each command's real
+// flag.FlagSet for flag names and descriptions.
+func buildCLICommands() []completionCmd {
+	return []completionCmd{
+		{
+			name:  "install",
+			desc:  "Install the selected layers into a target home",
+			flags: completionFlagsFromSet(commandFlagSet("install")),
+		},
+		{
+			name:    "fetch",
+			desc:    "Clone or update declared [skill_sources] repos",
+			argKind: "skill-sources",
+			flags:   completionFlagsFromSet(commandFlagSet("fetch")),
+		},
+		{
+			name:  "status",
+			desc:  "Print the saved workstation selection",
+			flags: completionFlagsFromSet(commandFlagSet("status")),
+		},
+		{
+			name:  "check",
+			desc:  "Validate the manifest, skills, and installed links",
+			flags: completionFlagsFromSet(commandFlagSet("check")),
+		},
+		{
+			name:  "tools",
+			desc:  "Print the merged mise.toml for a selection",
+			flags: completionFlagsFromSet(commandFlagSet("tools")),
+		},
+		{
+			name:  "self-update",
+			desc:  "Update the botfiles CLI binary",
+			flags: completionFlagsFromSet(commandFlagSet("self-update")),
+		},
+		{
+			name:     "completion",
+			desc:     "Generate shell completion script (zsh, bash, fish)",
+			argEnums: []string{"zsh", "bash", "fish"},
+		},
+		{
+			name: "version",
+			desc: "Print the CLI version",
+		},
+	}
+}
+
+var cliCommands = buildCLICommands()
 
 func runCompletion(args []string, stdout, stderr io.Writer) error {
 	fs := flagSet("completion", stderr)
@@ -155,21 +188,11 @@ func runCompleteHelper(args []string, stdout io.Writer) error {
 	if err := fs.Parse(args); err != nil || fs.NArg() != 1 {
 		return nil
 	}
-	source = expandLeadingTilde(source)
-	stateFile = expandLeadingTilde(stateFile)
-	if source == "" {
-		if saved, err := botfiles.LoadState(stateFile); err == nil && saved != nil && saved.Source != "" {
-			source = saved.Source
-		}
+	resolved, err := resolveSourceFromState(source, stateFile)
+	if err != nil {
+		return nil
 	}
-	if source == "" {
-		var err error
-		source, err = defaultSource()
-		if err != nil {
-			return nil
-		}
-	}
-	m, err := botfiles.Load(source)
+	m, err := botfiles.Load(resolved)
 	if err != nil {
 		return nil
 	}
@@ -190,21 +213,6 @@ func runCompleteHelper(args []string, stdout io.Writer) error {
 		fmt.Fprintln(stdout, item)
 	}
 	return nil
-}
-
-func expandLeadingTilde(p string) string {
-	if p == "" {
-		return ""
-	}
-	if p == "~" || strings.HasPrefix(p, "~/") {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			if p == "~" {
-				return home
-			}
-			return filepath.Join(home, filepath.FromSlash(strings.TrimPrefix(p, "~/")))
-		}
-	}
-	return p
 }
 
 func renderZshCompletion() string {

@@ -130,7 +130,7 @@ type installFlags struct {
 
 func (f *installFlags) given(name string) bool { return f.provided[name] }
 
-func parseInstallFlags(args []string, stderr io.Writer) (*installFlags, error) {
+func newInstallFlagSet(stderr io.Writer) (*flag.FlagSet, *installFlags) {
 	f := &installFlags{}
 	fs := flagSet("install", stderr)
 	fs.StringVar(&f.source, "source", "", "botfiles directory containing botfiles.toml")
@@ -149,6 +149,11 @@ func parseInstallFlags(args []string, stderr io.Writer) (*installFlags, error) {
 		fmt.Fprintf(stderr, "Usage: botfiles install [flags]\n\n")
 		fs.PrintDefaults()
 	}
+	return fs, f
+}
+
+func parseInstallFlags(args []string, stderr io.Writer) (*installFlags, error) {
+	fs, f := newInstallFlagSet(stderr)
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
@@ -176,7 +181,7 @@ func runInstall(args []string, stdout, stderr io.Writer) error {
 		mode = botfiles.ModeCopy
 	}
 
-	target := f.target
+	target := expandLeadingTilde(f.target)
 	if target == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -189,7 +194,7 @@ func runInstall(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("install: resolve target %q: %w", target, err)
 	}
 
-	statePath := f.stateFile
+	statePath := expandLeadingTilde(f.stateFile)
 	if mode == botfiles.ModeLink && statePath == "" {
 		statePath, err = botfiles.StatePath()
 		if err != nil {
@@ -206,15 +211,9 @@ func runInstall(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
-	source := f.source
-	if source == "" && saved != nil && saved.Source != "" {
-		source = saved.Source
-	}
-	if source == "" {
-		source, err = defaultSource()
-		if err != nil {
-			return fmt.Errorf("install: %w", err)
-		}
+	source, err := resolveSourceDir(f.source, saved)
+	if err != nil {
+		return fmt.Errorf("install: %w", err)
 	}
 
 	sel := botfiles.Select{
@@ -291,36 +290,78 @@ func defaultSource() (string, error) {
 	return filepath.Join(home, ".botfiles"), nil
 }
 
-func runFetch(args []string, stdout, stderr io.Writer) error {
-	var source, stateFile string
-	var dryRun, quiet bool
+// expandLeadingTilde expands "~" and "~/..." against os.UserHomeDir so flags
+// passed literally (for example via quotes or shell completion) resolve
+// consistently across commands.
+func expandLeadingTilde(p string) string {
+	if p == "" {
+		return ""
+	}
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if p == "~" {
+				return home
+			}
+			return filepath.Join(home, filepath.FromSlash(strings.TrimPrefix(p, "~/")))
+		}
+	}
+	return p
+}
+
+// resolveSourceDir resolves the manifest directory from an explicit flag, a
+// loaded workstation state, or the default ~/.botfiles path.
+func resolveSourceDir(explicit string, saved *botfiles.State) (string, error) {
+	if explicit != "" {
+		return expandLeadingTilde(explicit), nil
+	}
+	if saved != nil && saved.Source != "" {
+		return expandLeadingTilde(saved.Source), nil
+	}
+	return defaultSource()
+}
+
+// resolveSourceFromState resolves the manifest directory by consulting
+// stateFile when explicit is empty, then falling back to defaultSource.
+func resolveSourceFromState(explicit, stateFile string) (string, error) {
+	if explicit != "" {
+		return expandLeadingTilde(explicit), nil
+	}
+	saved, err := botfiles.LoadState(expandLeadingTilde(stateFile))
+	if err != nil {
+		return "", err
+	}
+	return resolveSourceDir("", saved)
+}
+
+type fetchFlags struct {
+	source    string
+	stateFile string
+	dryRun    bool
+	quiet     bool
+}
+
+func newFetchFlagSet(stderr io.Writer) (*flag.FlagSet, *fetchFlags) {
+	f := &fetchFlags{}
 	fs := flagSet("fetch", stderr)
-	fs.StringVar(&source, "source", "", "botfiles directory containing botfiles.toml")
-	fs.StringVar(&stateFile, "state-file", "", "workstation state file (default: XDG state dir)")
-	fs.BoolVar(&dryRun, "dry-run", false, "report actions without cloning or updating")
-	fs.BoolVar(&quiet, "quiet", false, "suppress per-source output")
+	fs.StringVar(&f.source, "source", "", "botfiles directory containing botfiles.toml")
+	fs.StringVar(&f.stateFile, "state-file", "", "workstation state file (default: XDG state dir)")
+	fs.BoolVar(&f.dryRun, "dry-run", false, "report actions without cloning or updating")
+	fs.BoolVar(&f.quiet, "quiet", false, "suppress per-source output")
 	fs.Usage = func() {
 		fmt.Fprintf(stderr, "Usage: botfiles fetch [flags] [source ...]\n\n")
 		fs.PrintDefaults()
 	}
+	return fs, f
+}
+
+func runFetch(args []string, stdout, stderr io.Writer) error {
+	fs, f := newFetchFlagSet(stderr)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if source == "" {
-		saved, err := botfiles.LoadState(stateFile)
-		if err != nil {
-			return fmt.Errorf("fetch: %w", err)
-		}
-		if saved != nil && saved.Source != "" {
-			source = saved.Source
-		}
-	}
-	if source == "" {
-		var err error
-		source, err = defaultSource()
-		if err != nil {
-			return fmt.Errorf("fetch: %w", err)
-		}
+	source, err := resolveSourceFromState(f.source, f.stateFile)
+	if err != nil {
+		return fmt.Errorf("fetch: %w", err)
 	}
 	m, err := botfiles.Load(source)
 	if err != nil {
@@ -328,9 +369,9 @@ func runFetch(args []string, stdout, stderr io.Writer) error {
 	}
 	opts := botfiles.FetchOptions{
 		Sources: fs.Args(),
-		DryRun:  dryRun,
+		DryRun:  f.dryRun,
 	}
-	if !quiet {
+	if !f.quiet {
 		opts.Logf = func(format string, args ...any) {
 			fmt.Fprintf(stdout, format+"\n", args...)
 		}
@@ -343,7 +384,7 @@ func runFetch(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintln(stdout, "no skill sources declared")
 		return nil
 	}
-	if dryRun {
+	if f.dryRun {
 		fmt.Fprintf(stdout, "dry run: %d clone(s), %d update(s), %d skipped\n",
 			len(res.Cloned), len(res.Updated), len(res.Skipped))
 	} else {
@@ -353,20 +394,26 @@ func runFetch(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
-func runStatus(args []string, stdout io.Writer) error {
+func newStatusFlagSet(stderr io.Writer) (*flag.FlagSet, *string) {
 	stateFile := ""
-	fs := flagSet("status", os.Stderr)
+	fs := flagSet("status", stderr)
 	fs.StringVar(&stateFile, "state-file", "", "workstation state file (default: XDG state dir)")
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: botfiles status [flags]\n\n")
+		fmt.Fprintf(stderr, "Usage: botfiles status [flags]\n\n")
 		fs.PrintDefaults()
 	}
+	return fs, &stateFile
+}
+
+func runStatus(args []string, stdout io.Writer) error {
+	fs, stateFilePtr := newStatusFlagSet(os.Stderr)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() > 0 {
 		return exitf(2, "status: unexpected argument %q", fs.Arg(0))
 	}
+	stateFile := expandLeadingTilde(*stateFilePtr)
 	st, err := botfiles.LoadState(stateFile)
 	if err != nil {
 		return fmt.Errorf("status: %w", err)
@@ -386,27 +433,48 @@ func runStatus(args []string, stdout io.Writer) error {
 	return nil
 }
 
-func runCheck(args []string, stdout io.Writer) error {
-	var source, target, stateFile, variant string
-	var harnesses, skillSets, variants stringList
-	fs := flagSet("check", os.Stderr)
-	fs.StringVar(&source, "source", "", "botfiles directory containing botfiles.toml")
-	fs.StringVar(&target, "target", "", "target home to verify installed links in")
-	fs.StringVar(&stateFile, "state-file", "", "workstation state file to validate")
-	fs.StringVar(&variant, "variant", "", "variant to check (v1 single-variant form)")
-	fs.Var(&variants, "variants", "comma-separated variants to check, in order")
-	fs.Var(&harnesses, "harnesses", "comma-separated harnesses to check (default: all)")
-	fs.Var(&skillSets, "skill-sets", "comma-separated skill sets overriding every layer's list")
+type checkFlags struct {
+	source    string
+	target    string
+	stateFile string
+	variant   string
+	harnesses stringList
+	skillSets stringList
+	variants  stringList
+}
+
+func newCheckFlagSet(stderr io.Writer) (*flag.FlagSet, *checkFlags) {
+	f := &checkFlags{}
+	fs := flagSet("check", stderr)
+	fs.StringVar(&f.source, "source", "", "botfiles directory containing botfiles.toml")
+	fs.StringVar(&f.target, "target", "", "target home to verify installed links in")
+	fs.StringVar(&f.stateFile, "state-file", "", "workstation state file to validate")
+	fs.StringVar(&f.variant, "variant", "", "variant to check (v1 single-variant form)")
+	fs.Var(&f.variants, "variants", "comma-separated variants to check, in order")
+	fs.Var(&f.harnesses, "harnesses", "comma-separated harnesses to check (default: all)")
+	fs.Var(&f.skillSets, "skill-sets", "comma-separated skill sets overriding every layer's list")
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: botfiles check [flags]\n\n")
+		fmt.Fprintf(stderr, "Usage: botfiles check [flags]\n\n")
 		fs.PrintDefaults()
 	}
+	return fs, f
+}
+
+func runCheck(args []string, stdout io.Writer) error {
+	fs, f := newCheckFlagSet(os.Stderr)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() > 0 {
 		return exitf(2, "check: unexpected argument %q", fs.Arg(0))
 	}
+	source := expandLeadingTilde(f.source)
+	target := expandLeadingTilde(f.target)
+	stateFile := expandLeadingTilde(f.stateFile)
+	variant := f.variant
+	variants := f.variants
+	harnesses := f.harnesses
+	skillSets := f.skillSets
 	if source == "" {
 		var err error
 		source, err = defaultSource()
@@ -473,21 +541,36 @@ func runCheck(args []string, stdout io.Writer) error {
 	return nil
 }
 
-func runTools(args []string, stdout io.Writer) error {
-	var source, variant string
-	var harnesses, variants stringList
-	fs := flagSet("tools", os.Stderr)
-	fs.StringVar(&source, "source", "", "botfiles directory containing botfiles.toml")
-	fs.StringVar(&variant, "variant", "", "variant whose tools to merge (v1 single-variant form)")
-	fs.Var(&variants, "variants", "comma-separated variants whose tools to merge, in order")
-	fs.Var(&harnesses, "harnesses", "comma-separated harnesses whose tools to merge")
+type toolsFlags struct {
+	source    string
+	variant   string
+	harnesses stringList
+	variants  stringList
+}
+
+func newToolsFlagSet(stderr io.Writer) (*flag.FlagSet, *toolsFlags) {
+	f := &toolsFlags{}
+	fs := flagSet("tools", stderr)
+	fs.StringVar(&f.source, "source", "", "botfiles directory containing botfiles.toml")
+	fs.StringVar(&f.variant, "variant", "", "variant whose tools to merge (v1 single-variant form)")
+	fs.Var(&f.variants, "variants", "comma-separated variants whose tools to merge, in order")
+	fs.Var(&f.harnesses, "harnesses", "comma-separated harnesses whose tools to merge")
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: botfiles tools [flags]\n\n")
+		fmt.Fprintf(stderr, "Usage: botfiles tools [flags]\n\n")
 		fs.PrintDefaults()
 	}
+	return fs, f
+}
+
+func runTools(args []string, stdout io.Writer) error {
+	fs, f := newToolsFlagSet(os.Stderr)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	source := expandLeadingTilde(f.source)
+	variant := f.variant
+	variants := f.variants
+	harnesses := f.harnesses
 	if fs.NArg() > 0 {
 		return exitf(2, "tools: unexpected argument %q", fs.Arg(0))
 	}

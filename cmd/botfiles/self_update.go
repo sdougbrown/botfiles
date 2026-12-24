@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -126,17 +127,27 @@ func runSelfUpdate(args []string, stdout, stderr io.Writer) error {
 	return runSelfUpdateWithConfig(args, cfg, stdout, stderr)
 }
 
-func runSelfUpdateWithConfig(args []string, cfg *selfUpdateConfig, stdout, stderr io.Writer) error {
-	var targetRaw string
-	var checkOnly, dryRun bool
+type selfUpdateFlags struct {
+	targetRaw string
+	checkOnly bool
+	dryRun    bool
+}
+
+func newSelfUpdateFlagSet(stderr io.Writer) (*flag.FlagSet, *selfUpdateFlags) {
+	f := &selfUpdateFlags{}
 	fs := flagSet("self-update", stderr)
-	fs.StringVar(&targetRaw, "version", "latest", "target version (e.g. 0.3.0, v0.3.0, or latest)")
-	fs.BoolVar(&checkOnly, "check", false, "check whether a newer version is available without modifying anything")
-	fs.BoolVar(&dryRun, "dry-run", false, "report how the upgrade would run without modifying anything")
+	fs.StringVar(&f.targetRaw, "version", "latest", "target version (e.g. 0.3.0, v0.3.0, or latest)")
+	fs.BoolVar(&f.checkOnly, "check", false, "check whether a newer version is available without modifying anything")
+	fs.BoolVar(&f.dryRun, "dry-run", false, "report how the upgrade would run without modifying anything")
 	fs.Usage = func() {
 		fmt.Fprintf(stderr, "Usage: botfiles self-update [flags]\n\n")
 		fs.PrintDefaults()
 	}
+	return fs, f
+}
+
+func runSelfUpdateWithConfig(args []string, cfg *selfUpdateConfig, stdout, stderr io.Writer) error {
+	fs, f := newSelfUpdateFlagSet(stderr)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -144,29 +155,30 @@ func runSelfUpdateWithConfig(args []string, cfg *selfUpdateConfig, stdout, stder
 		return exitf(2, "self-update: unexpected argument %q", fs.Arg(0))
 	}
 
-	target, err := normalizeTargetVersion(targetRaw)
+	target, err := normalizeTargetVersion(f.targetRaw)
 	if err != nil {
 		return exitf(2, "self-update: %v", err)
 	}
 
 	method := detectInstallMethod(cfg.exePath, cfg.miseDataDir)
 
-	if checkOnly {
+	if f.checkOnly {
 		rel, err := cfg.fetchRelease(target)
 		if err != nil {
 			return fmt.Errorf("self-update: %w", err)
 		}
-		if sameVersion(cfg.currentVersion, rel.TagName) {
+		switch evaluateRelease(cfg.currentVersion, target, rel) {
+		case verdictUpToDate:
 			fmt.Fprintf(stdout, "botfiles %s is up to date (installed via %s)\n", cfg.currentVersion, method)
-			return nil
-		}
-		if target == "latest" && isNewerSemver(cfg.currentVersion, rel.TagName) {
+		case verdictNewerLocal:
 			fmt.Fprintf(stdout, "botfiles %s is newer than latest release %s (installed via %s)\n", cfg.currentVersion, rel.TagName, method)
-			return nil
+		default:
+			fmt.Fprintf(stdout, "botfiles %s -> %s available (installed via %s)\n", cfg.currentVersion, rel.TagName, method)
 		}
-		fmt.Fprintf(stdout, "botfiles %s -> %s available (installed via %s)\n", cfg.currentVersion, rel.TagName, method)
 		return nil
 	}
+
+	dryRun := f.dryRun
 
 	switch method {
 	case installMise:
@@ -303,6 +315,26 @@ func parseCoreSemver(raw string) ([3]int, bool) {
 	return out, true
 }
 
+type releaseVerdict int
+
+const (
+	verdictUpdateAvailable releaseVerdict = iota
+	verdictUpToDate
+	verdictNewerLocal
+)
+
+// evaluateRelease classifies a fetched release against the running version and
+// requested target so --check and updateStandalone enforce identical rules.
+func evaluateRelease(current, target string, rel *githubRelease) releaseVerdict {
+	if sameVersion(current, rel.TagName) {
+		return verdictUpToDate
+	}
+	if target == "latest" && isNewerSemver(current, rel.TagName) {
+		return verdictNewerLocal
+	}
+	return verdictUpdateAvailable
+}
+
 type githubRelease struct {
 	TagName string        `json:"tag_name"`
 	Assets  []githubAsset `json:"assets"`
@@ -337,11 +369,11 @@ func (c *selfUpdateConfig) updateStandalone(target string, dryRun bool, stdout i
 	if err != nil {
 		return fmt.Errorf("self-update: %w", err)
 	}
-	if sameVersion(c.currentVersion, rel.TagName) {
+	switch evaluateRelease(c.currentVersion, target, rel) {
+	case verdictUpToDate:
 		fmt.Fprintf(stdout, "botfiles %s is already up to date\n", c.currentVersion)
 		return nil
-	}
-	if target == "latest" && isNewerSemver(c.currentVersion, rel.TagName) {
+	case verdictNewerLocal:
 		fmt.Fprintf(stdout, "botfiles %s is newer than latest release %s; pass --version %s to downgrade\n", c.currentVersion, rel.TagName, rel.TagName)
 		return nil
 	}
