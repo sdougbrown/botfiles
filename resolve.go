@@ -701,6 +701,17 @@ func (m *Manifest) sourcePath(rel string) (string, error) {
 	return real, nil
 }
 
+// errSkillMissing marks a skill directory that does not exist inside an
+// otherwise valid skills root.
+var errSkillMissing = errors.New("missing skill directory")
+
+type skillMissingError struct {
+	msg string
+}
+
+func (e *skillMissingError) Error() string        { return e.msg }
+func (e *skillMissingError) Is(target error) bool { return target == errSkillMissing }
+
 // skillRef identifies one skill directory and which root supplies it.
 // An empty source means the local <root>/skills/ directory; a non-empty source
 // names a [skill_sources.<name>] entry.
@@ -789,7 +800,7 @@ func (m *Manifest) skillSourcePath(ref skillRef) (linkSource, containmentRoot st
 	info, err := os.Stat(candidate)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return "", "", fmt.Errorf("skill %q has no directory in %s (%s)", ref.name, skillSourceLabel(ref.source), filepath.ToSlash(candidate))
+			return "", "", &skillMissingError{msg: fmt.Sprintf("skill %q has no directory in %s (%s)", ref.name, skillSourceLabel(ref.source), filepath.ToSlash(candidate))}
 		}
 		return "", "", fmt.Errorf("skill %q in %s: %w", ref.name, skillSourceLabel(ref.source), err)
 	}
@@ -819,7 +830,7 @@ func (m *Manifest) skillSource(name string) (string, error) {
 	info, err := os.Stat(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return "", fmt.Errorf("skill %q has no directory at %s", name, filepath.ToSlash(filepath.Join(m.dir, "skills", name)))
+			return "", &skillMissingError{msg: fmt.Sprintf("skill %q has no directory at %s", name, filepath.ToSlash(filepath.Join(m.dir, "skills", name)))}
 		}
 		return "", fmt.Errorf("skill %q: %w", name, err)
 	}

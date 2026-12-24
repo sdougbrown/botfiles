@@ -455,6 +455,15 @@ ref = "main"
 		t.Errorf("saved-state fetch stdout = %q", stdout)
 	}
 
+	// Corrupt state file fails closed instead of falling back to ~/.botfiles.
+	badState := filepath.Join(t.TempDir(), "bad-state.json")
+	if err := os.WriteFile(badState, []byte("{not valid json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runCLI(t, "fetch", "--state-file", badState, "ext"); err == nil || !strings.Contains(err.Error(), "parse state") {
+		t.Fatalf("fetch with corrupt state = %v, want parse state error", err)
+	}
+
 	// Unknown source fails closed.
 	if _, _, err := runCLI(t, "fetch", "--source", root, "ghost"); err == nil {
 		t.Fatal("fetch accepted unknown source")

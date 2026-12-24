@@ -127,16 +127,22 @@ func (m *Manifest) Fetch(opts FetchOptions) (*FetchResult, error) {
 			if _, gerr := os.Stat(filepath.Join(dest, ".git")); gerr != nil {
 				return nil, fmt.Errorf("skill_sources.%s: %s exists and is not a git repository or symlink", name, dest)
 			}
+			if err := requireCleanWorktree(dest); err != nil {
+				return nil, fmt.Errorf("skill_sources.%s: %w", name, err)
+			}
+			curURL, err := readRemoteOrigin(dest)
+			if err != nil {
+				return nil, fmt.Errorf("skill_sources.%s: %w", name, err)
+			}
 			if opts.DryRun {
 				res.Updated = append(res.Updated, name)
 				res.logf(opts, "would update %s (%s)", name, formatSourceRef(url, src.Ref))
 				continue
 			}
-			if err := requireCleanWorktree(dest); err != nil {
-				return nil, fmt.Errorf("skill_sources.%s: %w", name, err)
-			}
-			if err := syncRemoteOrigin(dest, url); err != nil {
-				return nil, fmt.Errorf("skill_sources.%s: %w", name, err)
+			if curURL != url {
+				if err := runGit(dest, "remote", "set-url", "origin", url); err != nil {
+					return nil, fmt.Errorf("skill_sources.%s: update origin remote: %w", name, err)
+				}
 			}
 			if err := runGit(dest, "fetch", "--tags", "--prune", "--prune-tags", "origin"); err != nil {
 				return nil, fmt.Errorf("skill_sources.%s: git fetch: %w", name, err)
@@ -201,18 +207,12 @@ func requireCleanWorktree(dir string) error {
 	return nil
 }
 
-func syncRemoteOrigin(dir, wantURL string) error {
+func readRemoteOrigin(dir string) (string, error) {
 	cur, err := gitOutput(dir, "remote", "get-url", "origin")
 	if err != nil {
-		return fmt.Errorf("read origin remote: %w", err)
+		return "", fmt.Errorf("read origin remote: %w", err)
 	}
-	if strings.TrimSpace(cur) == wantURL {
-		return nil
-	}
-	if err := runGit(dir, "remote", "set-url", "origin", wantURL); err != nil {
-		return fmt.Errorf("update origin remote: %w", err)
-	}
-	return nil
+	return strings.TrimSpace(cur), nil
 }
 
 // checkoutSourceRef resolves ref to a commit SHA and checks it out detached.

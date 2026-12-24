@@ -1,6 +1,7 @@
 package botfiles
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -149,7 +150,7 @@ func (m *Manifest) checkSkillSet(name string) error {
 	var missing []string
 	for _, ref := range refs {
 		if _, _, err := m.skillSourcePath(ref); err != nil {
-			if strings.Contains(err.Error(), "has no directory") {
+			if errors.Is(err, errSkillMissing) {
 				missing = append(missing, ref.name)
 				continue
 			}

@@ -299,7 +299,11 @@ func runFetch(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	if source == "" {
-		if saved, err := botfiles.LoadState(stateFile); err == nil && saved != nil && saved.Source != "" {
+		saved, err := botfiles.LoadState(stateFile)
+		if err != nil {
+			return fmt.Errorf("fetch: %w", err)
+		}
+		if saved != nil && saved.Source != "" {
 			source = saved.Source
 		}
 	}

@@ -560,6 +560,21 @@ skill_sets = ["combined", "ext-list"]
 		t.Fatalf("Check = %+v, want empty", findings)
 	}
 
+	// Missing skills inside a fetched external source aggregate into one
+	// "missing skill directories" finding via errSkillMissing.
+	writeFiles(t, root, map[string]string{"lists/ext.txt": "ext-a\nghost-b\nghost-a\n"})
+	missingFindings := Check(m, CheckOptions{})
+	sawAggregated := false
+	for _, f := range missingFindings {
+		if f.Where == "skill_sets.ext-list" && f.Message == "missing skill directories: ghost-a, ghost-b" {
+			sawAggregated = true
+		}
+	}
+	if !sawAggregated {
+		t.Fatalf("Check findings for missing external skills = %+v, want aggregated missing skill directories", missingFindings)
+	}
+	writeFiles(t, root, map[string]string{"lists/ext.txt": "ext-a\n"})
+
 	// Removing .skill-sources/ext causes Check on ext-list to report the
 	// unfetched-source error directly rather than "missing skill directories".
 	if err := os.RemoveAll(filepath.Join(root, SkillSourcesDir, "ext")); err != nil {
@@ -654,10 +669,13 @@ repo = "`+filepath.ToSlash(repo1)+`"
 		t.Fatalf("Fetch dry-run update = %+v, %v", dres, err)
 	}
 
-	// Dirty worktree fails closed instead of silently keeping or losing changes.
+	// Dirty worktree fails closed in both dry-run and real fetch.
 	dirtyFile := filepath.Join(root, SkillSourcesDir, "ext", "untracked.txt")
 	if err := os.WriteFile(dirtyFile, []byte("dirty\n"), 0o600); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := m1.Fetch(FetchOptions{DryRun: true}); err == nil || !strings.Contains(err.Error(), "uncommitted or untracked") {
+		t.Fatalf("Fetch dry-run on dirty worktree = %v, want dirty error", err)
 	}
 	if _, err := m1.Fetch(FetchOptions{}); err == nil || !strings.Contains(err.Error(), "uncommitted or untracked") {
 		t.Fatalf("Fetch dirty worktree = %v, want dirty error", err)
