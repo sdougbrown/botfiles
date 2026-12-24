@@ -100,6 +100,18 @@ In link mode a bare `botfiles install` reloads the saved selection; any flag you
 pass replaces the saved value for that field. Copy mode never reads or writes the
 state file.
 
+### `fetch` flags
+
+`botfiles fetch [flags] [source ...]` clones or updates every declared
+`[skill_sources]` repository (or only the named sources).
+
+| Flag | Meaning |
+|---|---|
+| `--source DIR` | botfiles directory (default: saved state, else `~/.botfiles`) |
+| `--state-file FILE` | State file (default: `$XDG_STATE_HOME/botfiles/state.json`) |
+| `--dry-run` | Report clone/update actions without modifying `.skill-sources/` |
+| `--quiet` | Suppress per-source output |
+
 ## `botfiles.toml`
 
 Unknown keys are rejected. `version = 1` is required.

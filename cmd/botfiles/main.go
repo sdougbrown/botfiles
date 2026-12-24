@@ -284,10 +284,11 @@ func defaultSource() (string, error) {
 }
 
 func runFetch(args []string, stdout, stderr io.Writer) error {
-	var source string
+	var source, stateFile string
 	var dryRun, quiet bool
 	fs := flagSet("fetch", stderr)
 	fs.StringVar(&source, "source", "", "botfiles directory containing botfiles.toml")
+	fs.StringVar(&stateFile, "state-file", "", "workstation state file (default: XDG state dir)")
 	fs.BoolVar(&dryRun, "dry-run", false, "report actions without cloning or updating")
 	fs.BoolVar(&quiet, "quiet", false, "suppress per-source output")
 	fs.Usage = func() {
@@ -296,6 +297,11 @@ func runFetch(args []string, stdout, stderr io.Writer) error {
 	}
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if source == "" {
+		if saved, err := botfiles.LoadState(stateFile); err == nil && saved != nil && saved.Source != "" {
+			source = saved.Source
+		}
 	}
 	if source == "" {
 		var err error

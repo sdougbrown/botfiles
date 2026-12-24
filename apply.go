@@ -732,7 +732,7 @@ func copyTreeWalk(src, dest, root string, active map[string]bool) error {
 				return err
 			}
 			if !inside {
-				return fmt.Errorf("refusing to copy symlink %s: target %s escapes botfiles root", cur, real)
+				return fmt.Errorf("refusing to copy symlink %s: target %s escapes source root", cur, real)
 			}
 			targetInfo, err := os.Stat(real)
 			if err != nil {

@@ -71,6 +71,9 @@ flat = { source = "flat", file = "lists/flat.txt" }
 	if got := ResolveRepoURL(m.SkillSources["umpire"].Repo); got != "https://github.com/umpire-tools/umpire-skills.git" {
 		t.Errorf("ResolveRepoURL = %q", got)
 	}
+	if got := ResolveRepoURL("github:umpire-tools/umpire-skills.git"); got != "https://github.com/umpire-tools/umpire-skills.git" {
+		t.Errorf("ResolveRepoURL(.git) = %q", got)
+	}
 	if got := m.SkillSources["umpire"].EffectiveSubdir(); got != "skills" {
 		t.Errorf("umpire EffectiveSubdir = %q", got)
 	}
@@ -80,13 +83,18 @@ flat = { source = "flat", file = "lists/flat.txt" }
 
 	invalid := map[string]string{
 		"unknown field":    "version = 1\n[skill_sources.a]\nrepo = \"github:o/r\"\nbogus = 1\n",
+		"dash name":        "version = 1\n[skill_sources.\"-a\"]\nrepo = \"github:o/r\"\n",
+		"space name":       "version = 1\n[skill_sources.\"a b\"]\nrepo = \"github:o/r\"\n",
 		"empty repo":       "version = 1\n[skill_sources.a]\nrepo = \"\"\n",
 		"dash repo":        "version = 1\n[skill_sources.a]\nrepo = \"--upload-pack=evil\"\n",
 		"bad github slug":  "version = 1\n[skill_sources.a]\nrepo = \"github:onlyone\"\n",
 		"deep github slug": "version = 1\n[skill_sources.a]\nrepo = \"github:a/b/c\"\n",
+		"github query":     "version = 1\n[skill_sources.a]\nrepo = \"github:o/r?x=1\"\n",
+		"github userinfo":  "version = 1\n[skill_sources.a]\nrepo = \"github:o@evil/r\"\n",
 		"dash ref":         "version = 1\n[skill_sources.a]\nrepo = \"github:o/r\"\nref = \"-bad\"\n",
 		"space ref":        "version = 1\n[skill_sources.a]\nrepo = \"github:o/r\"\nref = \"main branch\"\n",
 		"escape subdir":    "version = 1\n[skill_sources.a]\nrepo = \"github:o/r\"\nsubdir = \"../skills\"\n",
+		"unclean subdir":   "version = 1\n[skill_sources.a]\nrepo = \"github:o/r\"\nsubdir = \"skills/\"\n",
 		"abs subdir":       "version = 1\n[skill_sources.a]\nrepo = \"github:o/r\"\nsubdir = \"/etc\"\n",
 		"unknown source":   "version = 1\n[skill_sets]\nu = { source = \"missing\", include = [\"*\"] }\n",
 		"source only":      "version = 1\n[skill_sources.a]\nrepo = \"github:o/r\"\n[skill_sets]\nu = { source = \"a\" }\n",
@@ -504,5 +512,255 @@ repo = "github:example/repo"
 	}
 	if _, err := m.Fetch(FetchOptions{}); err == nil || !strings.Contains(err.Error(), "not a git repository") {
 		t.Fatalf("Fetch occupied = %v, want non-git error", err)
+	}
+	if _, err := m.Fetch(FetchOptions{Sources: []string{"occupied", "occupied"}}); err == nil || !strings.Contains(err.Error(), "selected more than once") {
+		t.Fatalf("Fetch duplicate = %v, want duplicate error", err)
+	}
+}
+
+func TestSkillSourcesExcludeResolvesCollisionAndFileSetChecks(t *testing.T) {
+	root := newTree(t, map[string]string{
+		"skills/dup/SKILL.md":                      "local-dup\n",
+		"skills/local-only/SKILL.md":               "local\n",
+		".skill-sources/ext/skills/dup/SKILL.md":   "ext-dup\n",
+		".skill-sources/ext/skills/ext-a/SKILL.md": "ext-a\n",
+		"lists/ext.txt":                            "ext-a\n",
+	})
+	m := writeManifest(t, root, `
+version = 1
+
+[skill_sources.ext]
+repo = "github:example/ext"
+
+[skill_sets]
+ext = { source = "ext", include = ["*"] }
+ext-list = { source = "ext", file = "lists/ext.txt" }
+combined = { include = ["*", "@ext"], exclude = ["dup"] }
+
+[shared]
+skills_dir = ".agents/skills"
+skill_sets = ["combined", "ext-list"]
+`)
+
+	res, err := m.Resolve(Select{})
+	if err != nil {
+		t.Fatalf("Resolve with excluded collision: %v", err)
+	}
+	got := map[string]bool{}
+	for _, l := range res.Links {
+		got[l.Dest] = true
+	}
+	if got[".agents/skills/dup"] {
+		t.Error("excluded colliding skill dup leaked into links")
+	}
+	if !got[".agents/skills/local-only"] || !got[".agents/skills/ext-a"] {
+		t.Fatalf("links = %v, want local-only and ext-a", got)
+	}
+	if findings := Check(m, CheckOptions{}); len(findings) != 0 {
+		t.Fatalf("Check = %+v, want empty", findings)
+	}
+
+	// Removing .skill-sources/ext causes Check on ext-list to report the
+	// unfetched-source error directly rather than "missing skill directories".
+	if err := os.RemoveAll(filepath.Join(root, SkillSourcesDir, "ext")); err != nil {
+		t.Fatal(err)
+	}
+	findings := Check(m, CheckOptions{})
+	sawFetchHint := false
+	for _, f := range findings {
+		if f.Where == "skill_sets.ext-list" && strings.Contains(f.Message, "botfiles fetch") {
+			sawFetchHint = true
+		}
+	}
+	if !sawFetchHint {
+		t.Fatalf("Check findings for unfetched file-based set = %+v, want botfiles fetch hint", findings)
+	}
+}
+
+func TestSkillSourcesContainmentRejectsEscapingSkillAndSubdir(t *testing.T) {
+	outside := newTree(t, map[string]string{
+		"escaped/SKILL.md": "outside\n",
+	})
+	root := newTree(t, map[string]string{
+		".skill-sources/ext/skills/ok/SKILL.md": "ok\n",
+	})
+	if err := os.Symlink(filepath.Join(outside, "escaped"), filepath.Join(root, SkillSourcesDir, "ext", "skills", "bad")); err != nil {
+		t.Fatal(err)
+	}
+	m := writeManifest(t, root, `
+version = 1
+
+[skill_sources.ext]
+repo = "github:example/ext"
+
+[skill_sets]
+bad = { source = "ext", file = "lists/bad.txt" }
+
+[shared]
+skills_dir = ".agents/skills"
+skill_sets = ["bad"]
+`)
+	writeFiles(t, root, map[string]string{"lists/bad.txt": "bad\n"})
+	if _, err := m.Resolve(Select{}); err == nil || !strings.Contains(err.Error(), "outside its repository") {
+		t.Fatalf("Resolve escaping skill = %v, want outside its repository", err)
+	}
+}
+
+func TestFetchSafetyDirtyWorktreeRemoteSwitchAndFailedCloneCleanup(t *testing.T) {
+	// Upstream 1 on branch "main".
+	repo1, _ := initGitSkillRepo(t, map[string]string{
+		"skills/a/SKILL.md": "from-repo1\n",
+	})
+	// Upstream 2 on default branch "trunk".
+	repo2 := t.TempDir()
+	mustGit(t, repo2, "init", "-b", "trunk")
+	mustGit(t, repo2, "config", "user.email", "test@example.com")
+	mustGit(t, repo2, "config", "user.name", "Test")
+	writeFiles(t, repo2, map[string]string{"skills/b/SKILL.md": "from-repo2\n"})
+	mustGit(t, repo2, "add", ".")
+	mustGit(t, repo2, "commit", "-m", "init trunk")
+
+	root := newTree(t, map[string]string{})
+
+	// Failed checkout on a fresh clone cleans up the partial directory.
+	mBad := writeManifest(t, root, `
+version = 1
+
+[skill_sources.ext]
+repo = "`+filepath.ToSlash(repo1)+`"
+ref = "does-not-exist"
+`)
+	if _, err := mBad.Fetch(FetchOptions{}); err == nil {
+		t.Fatal("Fetch accepted missing ref")
+	}
+	if _, err := os.Stat(filepath.Join(root, SkillSourcesDir, "ext")); !os.IsNotExist(err) {
+		t.Fatalf("failed fresh clone left %s behind", filepath.Join(root, SkillSourcesDir, "ext"))
+	}
+
+	// Clone repo1 with empty ref (default branch).
+	m1 := writeManifest(t, root, `
+version = 1
+
+[skill_sources.ext]
+repo = "`+filepath.ToSlash(repo1)+`"
+`)
+	if _, err := m1.Fetch(FetchOptions{}); err != nil {
+		t.Fatalf("Fetch repo1: %v", err)
+	}
+
+	// Dry run on existing clone reports Updated.
+	dres, err := m1.Fetch(FetchOptions{DryRun: true})
+	if err != nil || len(dres.Updated) != 1 || dres.Updated[0] != "ext" {
+		t.Fatalf("Fetch dry-run update = %+v, %v", dres, err)
+	}
+
+	// Dirty worktree fails closed instead of silently keeping or losing changes.
+	dirtyFile := filepath.Join(root, SkillSourcesDir, "ext", "untracked.txt")
+	if err := os.WriteFile(dirtyFile, []byte("dirty\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m1.Fetch(FetchOptions{}); err == nil || !strings.Contains(err.Error(), "uncommitted or untracked") {
+		t.Fatalf("Fetch dirty worktree = %v, want dirty error", err)
+	}
+	_ = os.Remove(dirtyFile)
+
+	// Switch repo URL to repo2 (whose default branch is "trunk", not "main").
+	m2 := writeManifest(t, root, `
+version = 1
+
+[skill_sources.ext]
+repo = "`+filepath.ToSlash(repo2)+`"
+`)
+	if _, err := m2.Fetch(FetchOptions{}); err != nil {
+		t.Fatalf("Fetch after remote switch + default branch rename: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, SkillSourcesDir, "ext", "skills", "b", "SKILL.md")); err != nil || string(data) != "from-repo2\n" {
+		t.Fatalf("repo2 skill b = %q, %v", string(data), err)
+	}
+
+	// Pointing ref at pruned branch "main" (which only existed on repo1's stale
+	// local refs/heads/main) must fail closed.
+	mStale := writeManifest(t, root, `
+version = 1
+
+[skill_sources.ext]
+repo = "`+filepath.ToSlash(repo2)+`"
+ref = "main"
+`)
+	if _, err := mStale.Fetch(FetchOptions{}); err == nil || !strings.Contains(err.Error(), "not found in origin") {
+		t.Fatalf("Fetch stale local branch = %v, want not found in origin", err)
+	}
+
+	// Broken local symlink fails closed.
+	_ = os.RemoveAll(filepath.Join(root, SkillSourcesDir, "ext"))
+	if err := os.Symlink(filepath.Join(t.TempDir(), "gone"), filepath.Join(root, SkillSourcesDir, "ext")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m2.Fetch(FetchOptions{}); err == nil || !strings.Contains(err.Error(), "is broken") {
+		t.Fatalf("Fetch broken symlink = %v, want broken symlink error", err)
+	}
+
+	// Symlinked .skill-sources parent directory fails closed.
+	rootSym := newTree(t, map[string]string{})
+	if err := os.Symlink(t.TempDir(), filepath.Join(rootSym, SkillSourcesDir)); err != nil {
+		t.Fatal(err)
+	}
+	mSym := writeManifest(t, rootSym, `
+version = 1
+
+[skill_sources.ext]
+repo = "`+filepath.ToSlash(repo1)+`"
+`)
+	if _, err := mSym.Fetch(FetchOptions{}); err == nil || !strings.Contains(err.Error(), "is a symlink") {
+		t.Fatalf("Fetch symlinked .skill-sources = %v, want symlink error", err)
+	}
+}
+
+func TestDanglingExternalSkillLinkDetectedAndPruned(t *testing.T) {
+	root := newTree(t, map[string]string{
+		"skills/core/SKILL.md": "core\n",
+	})
+	m := writeManifest(t, root, `
+version = 1
+
+[skill_sets]
+core = ["core"]
+
+[shared]
+skills_dir = ".agents/skills"
+skill_sets = ["core"]
+`)
+	home := t.TempDir()
+	skillsDir := filepath.Join(home, ".agents", "skills")
+	if err := os.MkdirAll(skillsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an orphaned dangling link from a previously removed skill source.
+	danglingTarget := filepath.Join(m.Root(), SkillSourcesDir, "removed-source", "skills", "old-skill")
+	if err := os.Symlink(danglingTarget, filepath.Join(skillsDir, "old-skill")); err != nil {
+		t.Fatal(err)
+	}
+
+	findings := Check(m, CheckOptions{TargetHome: home})
+	found := false
+	for _, f := range findings {
+		if f.Level == "warning" && f.Where == ".agents/skills" && strings.Contains(f.Message, "old-skill") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("Check missed dangling external skill link: %+v", findings)
+	}
+
+	res, err := m.Resolve(Select{})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	ares, err := res.Apply(home, ModeLink, ApplyOptions{})
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if len(ares.Pruned) != 1 || ares.Pruned[0] != ".agents/skills/old-skill" {
+		t.Fatalf("pruned = %v, want [.agents/skills/old-skill]", ares.Pruned)
 	}
 }

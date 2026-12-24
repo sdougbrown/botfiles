@@ -149,7 +149,11 @@ func (m *Manifest) checkSkillSet(name string) error {
 	var missing []string
 	for _, ref := range refs {
 		if _, _, err := m.skillSourcePath(ref); err != nil {
-			missing = append(missing, ref.name)
+			if strings.Contains(err.Error(), "has no directory") {
+				missing = append(missing, ref.name)
+				continue
+			}
+			return err
 		}
 	}
 	if len(missing) > 0 {

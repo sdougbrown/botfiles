@@ -431,4 +431,32 @@ ref = "main"
 	if !strings.Contains(stdout, "fetched: 0 cloned, 0 updated, 1 skipped") {
 		t.Errorf("stdout = %q", stdout)
 	}
+
+	// Quiet mode suppresses per-source lines, keeps summary.
+	stdout, _, err = runCLI(t, "fetch", "--source", root, "--quiet", "ext")
+	if err != nil {
+		t.Fatalf("fetch quiet: %v", err)
+	}
+	if strings.Contains(stdout, "skip ext") || !strings.Contains(stdout, "fetched:") {
+		t.Errorf("quiet stdout = %q", stdout)
+	}
+
+	// Saved workstation state supplies --source when omitted.
+	stateFile := filepath.Join(t.TempDir(), "state.json")
+	if _, _, err := runCLI(t, "install", "--source", root, "--harnesses", "poo",
+		"--target", t.TempDir(), "--state-file", stateFile); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	stdout, _, err = runCLI(t, "fetch", "--state-file", stateFile, "ext")
+	if err != nil {
+		t.Fatalf("fetch via saved state: %v", err)
+	}
+	if !strings.Contains(stdout, "1 skipped") {
+		t.Errorf("saved-state fetch stdout = %q", stdout)
+	}
+
+	// Unknown source fails closed.
+	if _, _, err := runCLI(t, "fetch", "--source", root, "ghost"); err == nil {
+		t.Fatal("fetch accepted unknown source")
+	}
 }

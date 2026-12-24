@@ -891,7 +891,7 @@ func (m *Manifest) expandSkillSetRefs(name string, stack []string) ([]skillRef, 
 				refs = append(refs, sub...)
 				continue
 			}
-			refs = append(refs, skillRef{name: ref})
+			refs = append(refs, skillRef{name: ref, source: ss.Source})
 		}
 	case ss.File != "":
 		entries, err := m.readSkillSetFile(ss.File)
@@ -955,10 +955,33 @@ func (m *Manifest) expandGlobSet(name string, ss *SkillSet, stack []string) ([]s
 		excludePatterns = append(excludePatterns, ex)
 	}
 
+	isExcluded := func(skillName string) (bool, error) {
+		if excluded[skillName] {
+			return true, nil
+		}
+		for _, pattern := range excludePatterns {
+			ok, err := path.Match(pattern, skillName)
+			if err != nil {
+				return false, fmt.Errorf("skill set %q: bad exclude pattern %q: %w", name, pattern, err)
+			}
+			if ok {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+
 	candidates := []skillRef{}
 	seen := map[string]string{}
 	addCandidate := func(ref skillRef) error {
 		if ref.name == "" {
+			return nil
+		}
+		skip, err := isExcluded(ref.name)
+		if err != nil {
+			return err
+		}
+		if skip {
 			return nil
 		}
 		if prev, ok := seen[ref.name]; ok {
@@ -992,7 +1015,11 @@ func (m *Manifest) expandGlobSet(name string, ss *SkillSet, stack []string) ([]s
 		entries, err := os.ReadDir(skillsRoot)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				return nil, fmt.Errorf("skill set %q: no skills directory at %s", name, filepath.ToSlash(filepath.Join(m.dir, "skills")))
+				displayDir := filepath.ToSlash(skillsRoot)
+				if ss.Source == "" {
+					displayDir = filepath.ToSlash(filepath.Join(m.dir, "skills"))
+				}
+				return nil, fmt.Errorf("skill set %q: no skills directory at %s", name, displayDir)
 			}
 			return nil, fmt.Errorf("skill set %q: %w", name, err)
 		}
@@ -1015,29 +1042,8 @@ func (m *Manifest) expandGlobSet(name string, ss *SkillSet, stack []string) ([]s
 		}
 	}
 
-	out := make([]skillRef, 0, len(candidates))
-	for _, ref := range candidates {
-		if excluded[ref.name] {
-			continue
-		}
-		skip := false
-		for _, pattern := range excludePatterns {
-			ok, err := path.Match(pattern, ref.name)
-			if err != nil {
-				return nil, fmt.Errorf("skill set %q: bad exclude pattern %q: %w", name, pattern, err)
-			}
-			if ok {
-				skip = true
-				break
-			}
-		}
-		if skip {
-			continue
-		}
-		out = append(out, ref)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
-	return out, nil
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].name < candidates[j].name })
+	return candidates, nil
 }
 
 func (m *Manifest) readSkillSetFile(rel string) ([]string, error) {

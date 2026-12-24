@@ -43,7 +43,8 @@ func (r *FetchResult) logf(opts FetchOptions, format string, args ...any) {
 // returned unchanged.
 func ResolveRepoURL(repo string) string {
 	if strings.HasPrefix(repo, "github:") {
-		return "https://github.com/" + strings.TrimPrefix(repo, "github:") + ".git"
+		slug := strings.TrimSuffix(strings.TrimPrefix(repo, "github:"), ".git")
+		return "https://github.com/" + slug + ".git"
 	}
 	return repo
 }
@@ -67,6 +68,17 @@ func (m *Manifest) Fetch(opts FetchOptions) (*FetchResult, error) {
 	}
 
 	baseDir := filepath.Join(m.root, SkillSourcesDir)
+	if info, lerr := os.Lstat(baseDir); lerr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("botfiles: %s is a symlink; requires a real directory", baseDir)
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("botfiles: %s exists and is not a directory", baseDir)
+		}
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return nil, fmt.Errorf("botfiles: stat %s: %w", baseDir, lerr)
+	}
+
 	for _, name := range names {
 		src := m.SkillSources[name]
 		url := ResolveRepoURL(src.Repo)
@@ -83,7 +95,7 @@ func (m *Manifest) Fetch(opts FetchOptions) (*FetchResult, error) {
 				return nil, fmt.Errorf("skill_sources.%s: local symlink %s -> %s is broken: %w", name, dest, target, serr)
 			}
 			if _, _, serr := m.skillSourceRoot(name); serr != nil {
-				return nil, fmt.Errorf("skill_sources.%s: %w", name, serr)
+				return nil, serr
 			}
 			res.Skipped = append(res.Skipped, name)
 			res.logf(opts, "skip %s (local symlink -> %s)", name, target)
@@ -97,14 +109,16 @@ func (m *Manifest) Fetch(opts FetchOptions) (*FetchResult, error) {
 			if err := os.MkdirAll(baseDir, 0o755); err != nil {
 				return nil, fmt.Errorf("skill_sources.%s: create %s: %w", name, baseDir, err)
 			}
-			if err := runGit("", "clone", "--", url, dest); err != nil {
+			if err := runGit("", "clone", "--no-checkout", "--", url, dest); err != nil {
 				return nil, fmt.Errorf("skill_sources.%s: git clone: %w", name, err)
 			}
 			if err := checkoutSourceRef(dest, src.Ref); err != nil {
+				_ = os.RemoveAll(dest)
 				return nil, fmt.Errorf("skill_sources.%s: checkout: %w", name, err)
 			}
 			if _, _, serr := m.skillSourceRoot(name); serr != nil {
-				return nil, fmt.Errorf("skill_sources.%s: %w", name, serr)
+				_ = os.RemoveAll(dest)
+				return nil, serr
 			}
 			res.Cloned = append(res.Cloned, name)
 			res.logf(opts, "clone %s (%s)", name, formatSourceRef(url, src.Ref))
@@ -118,17 +132,20 @@ func (m *Manifest) Fetch(opts FetchOptions) (*FetchResult, error) {
 				res.logf(opts, "would update %s (%s)", name, formatSourceRef(url, src.Ref))
 				continue
 			}
+			if err := requireCleanWorktree(dest); err != nil {
+				return nil, fmt.Errorf("skill_sources.%s: %w", name, err)
+			}
 			if err := syncRemoteOrigin(dest, url); err != nil {
 				return nil, fmt.Errorf("skill_sources.%s: %w", name, err)
 			}
-			if err := runGit(dest, "fetch", "--tags", "--prune", "origin"); err != nil {
+			if err := runGit(dest, "fetch", "--tags", "--prune", "--prune-tags", "origin"); err != nil {
 				return nil, fmt.Errorf("skill_sources.%s: git fetch: %w", name, err)
 			}
 			if err := checkoutSourceRef(dest, src.Ref); err != nil {
 				return nil, fmt.Errorf("skill_sources.%s: checkout: %w", name, err)
 			}
 			if _, _, serr := m.skillSourceRoot(name); serr != nil {
-				return nil, fmt.Errorf("skill_sources.%s: %w", name, serr)
+				return nil, serr
 			}
 			res.Updated = append(res.Updated, name)
 			res.logf(opts, "update %s (%s)", name, formatSourceRef(url, src.Ref))
@@ -158,7 +175,7 @@ func (m *Manifest) selectSkillSources(requested []string) ([]string, error) {
 			return nil, fmt.Errorf("botfiles: unknown skill source %q (declared: %s)", name, strings.Join(m.SkillSourceNames(), ", "))
 		}
 		if seen[name] {
-			continue
+			return nil, fmt.Errorf("botfiles: skill source %q selected more than once", name)
 		}
 		seen[name] = true
 		out = append(out, name)
@@ -171,6 +188,17 @@ func formatSourceRef(url, ref string) string {
 		return url
 	}
 	return url + " @ " + ref
+}
+
+func requireCleanWorktree(dir string) error {
+	status, err := gitOutput(dir, "status", "--porcelain")
+	if err != nil {
+		return fmt.Errorf("check worktree status: %w", err)
+	}
+	if strings.TrimSpace(status) != "" {
+		return fmt.Errorf("%s has uncommitted or untracked changes; clean it or replace it with a symlink to your checkout", dir)
+	}
+	return nil
 }
 
 func syncRemoteOrigin(dir, wantURL string) error {
@@ -187,20 +215,51 @@ func syncRemoteOrigin(dir, wantURL string) error {
 	return nil
 }
 
+// checkoutSourceRef resolves ref to a commit SHA and checks it out detached.
+// It checks origin branches and tags before raw SHAs, so a stale local
+// refs/heads/<branch> from git clone cannot mask a deleted remote branch.
 func checkoutSourceRef(dir, ref string) error {
 	if ref == "" {
-		if _, err := gitOutput(dir, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"); err != nil {
-			if err := runGit(dir, "remote", "set-head", "origin", "--auto"); err != nil {
-				return fmt.Errorf("resolve origin/HEAD: %w", err)
-			}
+		if err := runGit(dir, "remote", "set-head", "origin", "--auto"); err != nil {
+			return fmt.Errorf("resolve origin/HEAD: %w", err)
 		}
-		return runGit(dir, "checkout", "--detach", "refs/remotes/origin/HEAD")
+		sha, err := gitOutput(dir, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/HEAD^{commit}")
+		if err != nil {
+			return fmt.Errorf("resolve origin/HEAD commit: %w", err)
+		}
+		return runGit(dir, "checkout", "--detach", strings.TrimSpace(sha), "--")
 	}
-	remoteBranch := "refs/remotes/origin/" + ref
-	if _, err := gitOutput(dir, "rev-parse", "--verify", "--quiet", remoteBranch); err == nil {
-		return runGit(dir, "checkout", "--detach", remoteBranch)
+
+	for _, candidate := range []string{
+		"refs/remotes/origin/" + ref + "^{commit}",
+		"refs/tags/" + ref + "^{commit}",
+	} {
+		if sha, err := gitOutput(dir, "rev-parse", "--verify", "--quiet", candidate); err == nil {
+			return runGit(dir, "checkout", "--detach", strings.TrimSpace(sha), "--")
+		}
 	}
-	return runGit(dir, "checkout", "--detach", ref)
+
+	if isHexSHA(ref) || strings.HasPrefix(ref, "refs/") {
+		if sha, err := gitOutput(dir, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil {
+			return runGit(dir, "checkout", "--detach", strings.TrimSpace(sha), "--")
+		}
+	}
+
+	return fmt.Errorf("ref %q not found in origin", ref)
+}
+
+func isHexSHA(s string) bool {
+	if len(s) < 4 || len(s) > 64 {
+		return false
+	}
+	for _, r := range s {
+		switch {
+		case r >= '0' && r <= '9', r >= 'a' && r <= 'f', r >= 'A' && r <= 'F':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func runGit(dir string, args ...string) error {
@@ -213,6 +272,7 @@ func gitOutput(dir string, args ...string) (string, error) {
 	if dir != "" {
 		cmd.Dir = dir
 	}
+	cmd.Env = cleanGitEnv(os.Environ())
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -224,4 +284,22 @@ func gitOutput(dir string, args ...string) (string, error) {
 		return "", err
 	}
 	return out.String(), nil
+}
+
+// cleanGitEnv strips caller repository overrides (such as GIT_DIR from git
+// hooks) so git operates strictly on the target repository. It also disables
+// interactive credential prompts so missing authentication fails fast.
+func cleanGitEnv(environ []string) []string {
+	out := make([]string, 0, len(environ)+1)
+	for _, kv := range environ {
+		key, _, _ := strings.Cut(kv, "=")
+		switch key {
+		case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+			"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+			"GIT_PREFIX", "GIT_TERMINAL_PROMPT":
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "GIT_TERMINAL_PROMPT=0")
 }

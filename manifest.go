@@ -596,11 +596,25 @@ func validateRepo(repo string) error {
 	if strings.HasPrefix(repo, "github:") {
 		slug := strings.TrimPrefix(repo, "github:")
 		parts := strings.Split(slug, "/")
-		if len(parts) != 2 || parts[0] == "" || parts[1] == "" || parts[0] == "." || parts[0] == ".." || parts[1] == "." || parts[1] == ".." {
+		if len(parts) != 2 || !isGitHubSlugPart(parts[0]) || !isGitHubSlugPart(parts[1]) {
 			return fmt.Errorf("%q must be github:<owner>/<repo>", repo)
 		}
 	}
 	return nil
+}
+
+func isGitHubSlugPart(s string) bool {
+	if s == "" || s == "." || s == ".." {
+		return false
+	}
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '-', r == '.':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func validateGitRef(ref string) error {
