@@ -204,6 +204,69 @@ func TestCompletionFlagsMatchFlagSets(t *testing.T) {
 	}
 }
 
+func TestCompletionForwardsAllCompleteFlags(t *testing.T) {
+	flags := completeForwardFlags()
+	if len(flags) == 0 {
+		t.Fatal("completeForwardFlags returned empty")
+	}
+	shells := []struct {
+		name   string
+		script string
+		marker func(flagName string) string
+	}{
+		{"zsh", renderZshCompletion(), func(n string) string { return `opt_args[--` + n + `]` }},
+		{"bash", renderBashCompletion(), func(n string) string { return `fwd_args+=(--` + n + ` ` }},
+		{"fish", renderFishCompletion(), func(n string) string { return `set -a args --` + n + ` ` }},
+	}
+	for _, s := range shells {
+		for _, name := range flags {
+			if !strings.Contains(s.script, s.marker(name)) {
+				t.Errorf("%s completion does not forward __complete flag --%s", s.name, name)
+			}
+		}
+	}
+
+	// Exercise the zsh forwarding helper directly when zsh is installed.
+	if zshBin, err := exec.LookPath("zsh"); err == nil {
+		// Strip the compdef footer so we can invoke _botfiles_complete_dynamic directly.
+		zshScript := renderZshCompletion()
+		if idx := strings.Index(zshScript, "\nif [[ \"${funcstack[1]:-}\""); idx >= 0 {
+			zshScript = zshScript[:idx]
+		}
+		callLog := filepath.Join(t.TempDir(), "calls.txt")
+		harness := zshScript + `
+typeset -A opt_args
+opt_args=('--source' '"/tmp/my root"' '--state-file' '/tmp/s.json')
+botfiles() {
+  printf '%s\n' "$@" >> "` + callLog + `"
+  printf 'claude\npoo\n'
+}
+compadd() {
+  shift
+  printf 'ADDED:%s\n' "$*"
+}
+_botfiles_complete_dynamic harnesses 0
+`
+		cmd := exec.Command(zshBin, "-c", harness)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("zsh forwarding harness failed: %v\n%s", err, string(out))
+		}
+		got := string(out)
+		logged, err := os.ReadFile(callLog)
+		if err != nil {
+			t.Fatalf("read zsh call log: %v", err)
+		}
+		wantArgs := "__complete\n--source\n/tmp/my root\n--state-file\n/tmp/s.json\nharnesses\n"
+		if string(logged) != wantArgs {
+			t.Errorf("zsh forwarded argv:\n%q\nwant:\n%q", string(logged), wantArgs)
+		}
+		if !strings.Contains(got, "ADDED:claude poo\n") {
+			t.Errorf("zsh did not pass candidates to compadd:\n%s", got)
+		}
+	}
+}
+
 func TestBashCompletionFunctionalCases(t *testing.T) {
 	bashBin, err := exec.LookPath("bash")
 	if err != nil {

@@ -177,18 +177,39 @@ func runCompletion(args []string, stdout, stderr io.Writer) error {
 	}
 }
 
+type completeFlags struct {
+	source    string
+	stateFile string
+}
+
+func newCompleteFlagSet(stderr io.Writer) (*flag.FlagSet, *completeFlags) {
+	f := &completeFlags{}
+	fs := flagSet("__complete", stderr)
+	fs.StringVar(&f.source, "source", "", "")
+	fs.StringVar(&f.stateFile, "state-file", "", "")
+	return fs, f
+}
+
+// completeForwardFlags returns the flag names accepted by __complete in sorted
+// order so zsh, bash, and fish scripts all forward the same flag set.
+func completeForwardFlags() []string {
+	fs, _ := newCompleteFlagSet(io.Discard)
+	var names []string
+	fs.VisitAll(func(fl *flag.Flag) {
+		names = append(names, fl.Name)
+	})
+	return names
+}
+
 // runCompleteHelper prints dynamic completion candidates for one manifest
 // dimension. Errors exit cleanly with no output so shell completion never
 // prints diagnostics into the user's prompt.
 func runCompleteHelper(args []string, stdout io.Writer) error {
-	var source, stateFile string
-	fs := flagSet("__complete", io.Discard)
-	fs.StringVar(&source, "source", "", "")
-	fs.StringVar(&stateFile, "state-file", "", "")
+	fs, f := newCompleteFlagSet(io.Discard)
 	if err := fs.Parse(args); err != nil || fs.NArg() != 1 {
 		return nil
 	}
-	resolved, err := resolveSourceFromState(source, stateFile)
+	resolved, err := resolveSourceFromState(f.source, f.stateFile)
 	if err != nil {
 		return nil
 	}
@@ -226,13 +247,13 @@ _botfiles_complete_dynamic() {
   local -a items
   local -a cmd
   cmd=(botfiles __complete)
-  if [[ -n "${opt_args[--source]:-}" ]]; then
-    cmd+=(--source "${(Q)opt_args[--source]}")
-  fi
-  if [[ -n "${opt_args[--state-file]:-}" ]]; then
-    cmd+=(--state-file "${(Q)opt_args[--state-file]}")
-  fi
-  items=(${(f)"$("${cmd[@]}" "$kind" 2>/dev/null)"})
+`)
+	for _, name := range completeForwardFlags() {
+		fmt.Fprintf(&b, "  if [[ -n \"${opt_args[--%s]:-}\" ]]; then\n", name)
+		fmt.Fprintf(&b, "    cmd+=(--%s \"${(Q)opt_args[--%s]}\")\n", name, name)
+		b.WriteString("  fi\n")
+	}
+	b.WriteString(`  items=(${(f)"$("${cmd[@]}" "$kind" 2>/dev/null)"})
   items=(${items:#})
   [[ ${#items[@]} -eq 0 ]] && return 1
   if [[ "$comma" == "1" ]]; then
@@ -336,24 +357,16 @@ func renderBashCompletion() string {
 _botfiles_complete_words() {
   local kind="$1"
   local cur="$2"
-  local src="$3"
-  local stf="$4"
-  local comma="$5"
-  local out_prefix="$6"
+  local comma="$3"
+  local out_prefix="$4"
+  shift 4
   local prefix="$out_prefix"
   local token="$cur"
   if [[ "$comma" == "1" && "$cur" == *,* ]]; then
     prefix="${out_prefix}${cur%,*},"
     token="${cur##*,}"
   fi
-  local -a args=(__complete)
-  if [[ -n "$src" ]]; then
-    args+=(--source "$src")
-  fi
-  if [[ -n "$stf" ]]; then
-    args+=(--state-file "$stf")
-  fi
-  args+=("$kind")
+  local -a args=(__complete ${@+"$@"} "$kind")
   local item
   while IFS= read -r item; do
     [[ -z "$item" ]] && continue
@@ -376,38 +389,30 @@ _botfiles_complete_path() {
 
 _botfiles_completions() {
   COMPREPLY=()
-  local cur prev cmd src="" stf=""
+  local cur prev cmd
+  local -a fwd_args=()
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
 
   local i
   for ((i = 1; i < COMP_CWORD; i++)); do
     case "${COMP_WORDS[i]}" in
-      --source)
-        if [[ $((i + 1)) -lt COMP_CWORD && "${COMP_WORDS[i+1]}" == "=" ]]; then
-          if [[ $((i + 2)) -lt COMP_CWORD ]]; then
-            src="${COMP_WORDS[i+2]}"
-          fi
-        elif [[ $((i + 1)) -lt COMP_CWORD ]]; then
-          src="${COMP_WORDS[i+1]}"
-        fi
-        ;;
-      --source=*)
-        src="${COMP_WORDS[i]#--source=}"
-        ;;
-      --state-file)
-        if [[ $((i + 1)) -lt COMP_CWORD && "${COMP_WORDS[i+1]}" == "=" ]]; then
-          if [[ $((i + 2)) -lt COMP_CWORD ]]; then
-            stf="${COMP_WORDS[i+2]}"
-          fi
-        elif [[ $((i + 1)) -lt COMP_CWORD ]]; then
-          stf="${COMP_WORDS[i+1]}"
-        fi
-        ;;
-      --state-file=*)
-        stf="${COMP_WORDS[i]#--state-file=}"
-        ;;
-    esac
+`)
+	for _, name := range completeForwardFlags() {
+		fmt.Fprintf(&b, "      --%s)\n", name)
+		b.WriteString("        if [[ $((i + 1)) -lt COMP_CWORD && \"${COMP_WORDS[i+1]}\" == \"=\" ]]; then\n")
+		b.WriteString("          if [[ $((i + 2)) -lt COMP_CWORD ]]; then\n")
+		fmt.Fprintf(&b, "            fwd_args+=(--%s \"${COMP_WORDS[i+2]}\")\n", name)
+		b.WriteString("          fi\n")
+		b.WriteString("        elif [[ $((i + 1)) -lt COMP_CWORD ]]; then\n")
+		fmt.Fprintf(&b, "          fwd_args+=(--%s \"${COMP_WORDS[i+1]}\")\n", name)
+		b.WriteString("        fi\n")
+		b.WriteString("        ;;\n")
+		fmt.Fprintf(&b, "      --%s=*)\n", name)
+		fmt.Fprintf(&b, "        fwd_args+=(--%s \"${COMP_WORDS[i]#--%s=}\")\n", name, name)
+		b.WriteString("        ;;\n")
+	}
+	b.WriteString(`    esac
   done
 
   if [[ $COMP_CWORD -eq 1 ]]; then
@@ -446,19 +451,19 @@ _botfiles_completions() {
       return 0
       ;;
     --harnesses)
-      _botfiles_complete_words harnesses "$val" "$src" "$stf" 1 "$out_prefix"
+      _botfiles_complete_words harnesses "$val" 1 "$out_prefix" ${fwd_args[@]+"${fwd_args[@]}"}
       return 0
       ;;
     --variants)
-      _botfiles_complete_words variants "$val" "$src" "$stf" 1 "$out_prefix"
+      _botfiles_complete_words variants "$val" 1 "$out_prefix" ${fwd_args[@]+"${fwd_args[@]}"}
       return 0
       ;;
     --variant)
-      _botfiles_complete_words variants "$val" "$src" "$stf" 0 "$out_prefix"
+      _botfiles_complete_words variants "$val" 0 "$out_prefix" ${fwd_args[@]+"${fwd_args[@]}"}
       return 0
       ;;
     --skill-sets)
-      _botfiles_complete_words skill-sets "$val" "$src" "$stf" 1 "$out_prefix"
+      _botfiles_complete_words skill-sets "$val" 1 "$out_prefix" ${fwd_args[@]+"${fwd_args[@]}"}
       return 0
       ;;
     --version)
@@ -478,7 +483,7 @@ _botfiles_completions() {
 			b.WriteString("      if [[ \"$cur\" == -* ]]; then\n")
 			fmt.Fprintf(&b, "        COMPREPLY=($(compgen -W \"%s\" -- \"$cur\"))\n", strings.Join(flagWords, " "))
 			b.WriteString("      else\n")
-			fmt.Fprintf(&b, "        _botfiles_complete_words %s \"$cur\" \"$src\" \"$stf\" 0 \"\"\n", cmd.argKind)
+			fmt.Fprintf(&b, "        _botfiles_complete_words %s \"$cur\" 0 \"\" ${fwd_args[@]+\"${fwd_args[@]}\"}\n", cmd.argKind)
 			b.WriteString("      fi\n")
 		} else if len(cmd.argEnums) > 0 {
 			b.WriteString("      if [[ $COMP_CWORD -eq 2 ]]; then\n")
@@ -508,15 +513,18 @@ function __botfiles_complete_dyn
   set -l i 1
   while test $i -le (count $tokens)
     set -l t $tokens[$i]
-    if test "$t" = "--source"; and test (math $i + 1) -le (count $tokens)
-      set -a args --source $tokens[(math $i + 1)]
-    else if string match -q -- '--source=*' "$t"
-      set -a args --source (string replace -- '--source=' '' "$t")
-    else if test "$t" = "--state-file"; and test (math $i + 1) -le (count $tokens)
-      set -a args --state-file $tokens[(math $i + 1)]
-    else if string match -q -- '--state-file=*' "$t"
-      set -a args --state-file (string replace -- '--state-file=' '' "$t")
-    end
+`)
+	for idx, name := range completeForwardFlags() {
+		kw := "else if"
+		if idx == 0 {
+			kw = "if"
+		}
+		fmt.Fprintf(&b, "    %s test \"$t\" = \"--%s\"; and test (math $i + 1) -le (count $tokens)\n", kw, name)
+		fmt.Fprintf(&b, "      set -a args --%s $tokens[(math $i + 1)]\n", name)
+		fmt.Fprintf(&b, "    else if string match -q -- '--%s=*' \"$t\"\n", name)
+		fmt.Fprintf(&b, "      set -a args --%s (string replace -- '--%s=' '' \"$t\")\n", name, name)
+	}
+	b.WriteString(`    end
     set i (math $i + 1)
   end
   set -a args $kind
