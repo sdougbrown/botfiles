@@ -78,6 +78,8 @@ for a container: real files, `0700`/`0600`, no symlinks, no host state.
 | `status` | Print the saved workstation selection |
 | `check` | Validate the manifest, skills, sources, and installed links |
 | `tools` | Print the merged `mise.toml` for a selection |
+| `self-update` | Update the `botfiles` CLI binary (mise, Homebrew, or GitHub Releases) |
+| `completion` | Generate shell completion scripts (`zsh`, `bash`, `fish`) |
 | `version` | Print the CLI version |
 
 ### `install` flags
@@ -111,6 +113,27 @@ state file.
 | `--state-file FILE` | State file (default: `$XDG_STATE_HOME/botfiles/state.json`) |
 | `--dry-run` | Report clone/update actions without modifying `.skill-sources/` |
 | `--quiet` | Suppress per-source output |
+
+### `self-update` and `completion`
+
+`botfiles self-update [--version <v>] [--check] [--dry-run]` detects how the
+running binary was installed: under `mise` it delegates to
+`mise use --global github:sdougbrown/botfiles@<version>`, under Homebrew it
+delegates to `brew upgrade --cask botfiles` (or `brew upgrade botfiles` for a
+formula install), for system packages (`/usr/bin`)
+it instructs you to use the system package manager, and for standalone binaries
+it downloads the GitHub release archive, verifies its SHA-256 against
+`checksums.txt`, and replaces the binary atomically.
+
+`botfiles completion <zsh|bash|fish>` prints a shell completion script covering
+subcommands, flags, and dynamic manifest values (harnesses, variants, skill
+sets, and skill sources). For zsh, write it to a directory on `fpath` before
+`compinit`:
+
+```sh
+mkdir -p ~/.local/share/zsh/site-functions
+botfiles completion zsh > ~/.local/share/zsh/site-functions/_botfiles
+```
 
 ## `botfiles.toml`
 
