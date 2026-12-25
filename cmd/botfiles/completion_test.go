@@ -197,9 +197,13 @@ func TestCompletionFlagsMatchFlagSets(t *testing.T) {
 			t.Errorf("command %q completion flags len = %d, FlagSet has %d", cmd.name, len(cmd.flags), count)
 		}
 	}
+	bashScript := renderBashCompletion()
 	for name := range flagCompletionHints {
 		if !usedHints[name] {
 			t.Errorf("stale flagCompletionHints entry %q matches no command flag", name)
+		}
+		if !strings.Contains(bashScript, "    --"+name+")\n") {
+			t.Errorf("bash completion missing value branch for hinted flag --%s", name)
 		}
 	}
 }

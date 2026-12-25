@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 
 	"github.com/sdougbrown/botfiles"
@@ -442,34 +443,33 @@ _botfiles_completions() {
   fi
 
   case "$flag" in
-    --source|--target)
-      _botfiles_complete_path -d "$val" "$out_prefix"
-      return 0
-      ;;
-    --state-file)
-      _botfiles_complete_path -f "$val" "$out_prefix"
-      return 0
-      ;;
-    --harnesses)
-      _botfiles_complete_words harnesses "$val" 1 "$out_prefix" ${fwd_args[@]+"${fwd_args[@]}"}
-      return 0
-      ;;
-    --variants)
-      _botfiles_complete_words variants "$val" 1 "$out_prefix" ${fwd_args[@]+"${fwd_args[@]}"}
-      return 0
-      ;;
-    --variant)
-      _botfiles_complete_words variants "$val" 0 "$out_prefix" ${fwd_args[@]+"${fwd_args[@]}"}
-      return 0
-      ;;
-    --skill-sets)
-      _botfiles_complete_words skill-sets "$val" 1 "$out_prefix" ${fwd_args[@]+"${fwd_args[@]}"}
-      return 0
-      ;;
-    --version)
-      return 0
-      ;;
-  esac
+`)
+	hintNames := make([]string, 0, len(flagCompletionHints))
+	for name := range flagCompletionHints {
+		hintNames = append(hintNames, name)
+	}
+	sort.Strings(hintNames)
+	for _, name := range hintNames {
+		meta := flagCompletionHints[name]
+		fmt.Fprintf(&b, "    --%s)\n", name)
+		switch meta.kind {
+		case flagDir:
+			b.WriteString("      _botfiles_complete_path -d \"$val\" \"$out_prefix\"\n")
+		case flagFile:
+			b.WriteString("      _botfiles_complete_path -f \"$val\" \"$out_prefix\"\n")
+		case flagHarnesses:
+			fmt.Fprintf(&b, "      _botfiles_complete_words harnesses \"$val\" %d \"$out_prefix\" ${fwd_args[@]+\"${fwd_args[@]}\"}\n", boolToInt(meta.comma))
+		case flagVariants:
+			fmt.Fprintf(&b, "      _botfiles_complete_words variants \"$val\" %d \"$out_prefix\" ${fwd_args[@]+\"${fwd_args[@]}\"}\n", boolToInt(meta.comma))
+		case flagSkillSets:
+			fmt.Fprintf(&b, "      _botfiles_complete_words skill-sets \"$val\" %d \"$out_prefix\" ${fwd_args[@]+\"${fwd_args[@]}\"}\n", boolToInt(meta.comma))
+		case flagString:
+			// Arbitrary string value: stop before falling through to flag names.
+		}
+		b.WriteString("      return 0\n")
+		b.WriteString("      ;;\n")
+	}
+	b.WriteString(`  esac
 
   case "$cmd" in
 `)

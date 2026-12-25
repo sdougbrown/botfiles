@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -406,9 +405,11 @@ func (c *selfUpdateConfig) updateStandalone(target string, dryRun bool, stdout i
 	if err != nil {
 		return fmt.Errorf("self-update: download %s: %w", archiveName, err)
 	}
+	// Verify archive download integrity against checksums.txt published in the
+	// same release (guards against transport corruption, not release signing).
 	sum := sha256.Sum256(archiveData)
 	gotHash := hex.EncodeToString(sum[:])
-	if subtle.ConstantTimeCompare([]byte(gotHash), []byte(wantHash)) != 1 {
+	if gotHash != wantHash {
 		return fmt.Errorf("self-update: checksum mismatch for %s (got %s, want %s)", archiveName, gotHash, wantHash)
 	}
 
