@@ -119,7 +119,8 @@ state file.
 `botfiles self-update [--version <v>] [--check] [--dry-run]` detects how the
 running binary was installed: under `mise` it delegates to
 `mise use --global github:sdougbrown/botfiles@<version>`, under Homebrew it
-delegates to `brew upgrade --cask botfiles`, for system packages (`/usr/bin`)
+delegates to `brew upgrade --cask botfiles` (or `brew upgrade botfiles` for a
+formula install), for system packages (`/usr/bin`)
 it instructs you to use the system package manager, and for standalone binaries
 it downloads the GitHub release archive, verifies its SHA-256 against
 `checksums.txt`, and replaces the binary atomically.

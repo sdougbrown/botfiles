@@ -157,10 +157,30 @@ ref = "main"
 }
 
 func TestCompletionCommandsMatchUsage(t *testing.T) {
+	inCompletion := map[string]bool{}
 	for _, cmd := range cliCommands {
+		inCompletion[cmd.name] = true
 		if !strings.Contains(usage, "botfiles "+cmd.name) {
 			t.Errorf("usage missing command %q from cliCommands", cmd.name)
 		}
+	}
+	foundInUsage := 0
+	for _, line := range strings.Split(usage, "\n") {
+		if !strings.HasPrefix(line, "  botfiles ") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		foundInUsage++
+		name := fields[1]
+		if !inCompletion[name] {
+			t.Errorf("cliCommands missing command %q listed in usage", name)
+		}
+	}
+	if foundInUsage != len(cliCommands) {
+		t.Errorf("parsed %d commands from usage, want %d", foundInUsage, len(cliCommands))
 	}
 }
 
