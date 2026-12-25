@@ -114,26 +114,43 @@ state file.
 | `--dry-run` | Report clone/update actions without modifying `.skill-sources/` |
 | `--quiet` | Suppress per-source output |
 
-### `self-update` and `completion`
+### `self-update`
 
 `botfiles self-update [--version <v>] [--check] [--dry-run]` detects how the
-running binary was installed: under `mise` it delegates to
-`mise use --global github:sdougbrown/botfiles@<version>`, under Homebrew it
+running binary was installed. Under `mise` it delegates to
+`mise use --global github:sdougbrown/botfiles@<version>`. Under Homebrew it
 delegates to `brew upgrade --cask botfiles` (or `brew upgrade botfiles` for a
-formula install), for system packages (`/usr/bin`)
-it instructs you to use the system package manager, and for standalone binaries
-it downloads the GitHub release archive, verifies its SHA-256 against
-`checksums.txt`, and replaces the binary atomically.
+formula install). For system packages (`/usr/bin`), it directs you to the
+system package manager. For standalone binaries, it downloads the GitHub
+release archive, verifies its SHA-256 against `checksums.txt`, and replaces the
+binary atomically.
 
-`botfiles completion <zsh|bash|fish>` prints a shell completion script covering
-subcommands, flags, and dynamic manifest values (harnesses, variants, skill
-sets, and skill sources). For zsh, write it to a directory on `fpath` before
-`compinit`:
+### Shell completion
+
+`botfiles completion <zsh|bash|fish>` prints a completion script covering
+subcommands, flags, and dynamic values from `botfiles.toml` (harnesses,
+variants, skill sets, and skill sources). Comma-separated flags complete after
+each comma, such as `botfiles install --variants hybrid,<Tab>`.
 
 ```sh
+# Bash (auto-loaded by bash-completion, or source from .bashrc)
+mkdir -p ~/.local/share/bash-completion/completions
+botfiles completion bash > ~/.local/share/bash-completion/completions/botfiles
+
+# Zsh (add fpath=(~/.local/share/zsh/site-functions $fpath) before compinit)
 mkdir -p ~/.local/share/zsh/site-functions
 botfiles completion zsh > ~/.local/share/zsh/site-functions/_botfiles
+
+# Fish
+mkdir -p ~/.config/fish/completions
+botfiles completion fish > ~/.config/fish/completions/botfiles.fish
 ```
+
+If `[tools]` also installs CLIs that expose a
+[cli-contract](https://github.com/sdougbrown/cli-contract) v1 schema,
+`cli-contract completion <shell> <cli>` generates standalone completion scripts
+into the same directories. A `[workstation]` `post_install` hook can refresh
+all of them on each `botfiles install`.
 
 ## `botfiles.toml`
 
