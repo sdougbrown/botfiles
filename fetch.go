@@ -53,9 +53,10 @@ func ResolveRepoURL(repo string) string {
 }
 
 // Fetch materializes declared [skill_sources] repositories under
-// <root>/.skill-sources/<name>. Existing symlinks at that path are treated as
-// local developer checkouts and left untouched; real repositories are fetched
-// and checked out to the declared ref.
+// <root>/.skill-sources/<name>. A live symlink at that path is treated as a
+// local checkout and skipped. A dangling symlink to a missing declared Local
+// path is replaced by a clone; real repositories are fetched and checked out
+// to the declared ref.
 func (m *Manifest) Fetch(opts FetchOptions) (*FetchResult, error) {
 	if m == nil || m.dir == "" {
 		return nil, errors.New("botfiles: manifest has no directory; load it with Load to fetch")

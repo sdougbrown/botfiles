@@ -1374,3 +1374,51 @@ skill_sets = ["ext"]
 		t.Fatalf("cloned skill = %q, %v", string(data), err)
 	}
 }
+
+func TestSkillSourcesDanglingManualSymlinkNotRemoved(t *testing.T) {
+	devRepo, _ := initGitSkillRepo(t, map[string]string{"skills/ext/SKILL.md": "dev\n"})
+	otherTarget := filepath.Join(t.TempDir(), "gone")
+	root := newTree(t, map[string]string{})
+	if err := os.MkdirAll(filepath.Join(root, SkillSourcesDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(root, SkillSourcesDir, "ext")
+	if err := os.Symlink(otherTarget, dest); err != nil {
+		t.Fatal(err)
+	}
+	m := writeManifest(t, root, `
+version = 1
+
+[skill_sources.ext]
+repo = "github:example/ext"
+local = "`+filepath.ToSlash(devRepo)+`"
+`)
+	if _, err := m.Fetch(FetchOptions{}); err == nil || !strings.Contains(err.Error(), "is broken") {
+		t.Fatalf("Fetch dangling manual symlink = %v, want broken symlink error", err)
+	}
+	if target, err := os.Readlink(dest); err != nil || filepath.Clean(target) != filepath.Clean(otherTarget) {
+		t.Fatalf("Fetch changed manual dangling symlink: %q, %v", target, err)
+	}
+}
+
+func TestSkillSourcesLinkRejectsSymlinkedBaseDirWithLocal(t *testing.T) {
+	devRepo, _ := initGitSkillRepo(t, map[string]string{"skills/ext/SKILL.md": "dev\n"})
+	shared := t.TempDir()
+	root := newTree(t, map[string]string{})
+	if err := os.Symlink(shared, filepath.Join(root, SkillSourcesDir)); err != nil {
+		t.Fatal(err)
+	}
+	m := writeManifest(t, root, `
+version = 1
+
+[skill_sources.ext]
+repo = "github:example/ext"
+local = "`+filepath.ToSlash(devRepo)+`"
+`)
+	if _, err := m.LinkLocalSkillSources("ext"); err == nil || !strings.Contains(err.Error(), "requires a real directory") {
+		t.Fatalf("LinkLocalSkillSources with symlinked base = %v, want symlink base error", err)
+	}
+	if _, err := os.Lstat(filepath.Join(shared, "ext")); !os.IsNotExist(err) {
+		t.Fatalf("LinkLocalSkillSources wrote into symlinked base: %v", err)
+	}
+}

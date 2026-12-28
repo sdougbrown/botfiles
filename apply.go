@@ -528,12 +528,15 @@ func (m *Manifest) managedSkillRoots() []string {
 			continue
 		}
 		p, ok, err := m.localSkillCheckout(name)
-		if err != nil || !ok {
+		if err != nil {
 			continue
 		}
 		subdir := src.EffectiveSubdir()
 		skillsRoot := filepath.Join(p, filepath.FromSlash(subdir))
 		roots = append(roots, skillsRoot)
+		if !ok {
+			continue
+		}
 		realRepo, err := filepath.EvalSymlinks(p)
 		if err != nil {
 			continue

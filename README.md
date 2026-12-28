@@ -292,12 +292,13 @@ that path exists, `botfiles fetch` and `botfiles install --link` create the
 `<source>/.skill-sources/<name>` symlink instead of cloning, `install --link`
 stays live against your edits, and `install --copy` copies the skills with
 containment checked against that checkout's root. A missing `local` path falls
-back to the fetched clone; an entry already present at `.skill-sources/<name>`
-(including a manual symlink) wins. Resolution also uses an existing `local`
-checkout directly when the symlink has not been created yet, so `--dry-run` and
-`check` stay offline. While linked, skills follow the checkout's working tree,
-so `ref` applies only to fetched clones. A non-git `local` path or a missing
-`subdir` fails closed.
+back to the fetched clone. An existing entry at `.skill-sources/<name>` wins,
+except that a dangling symlink to a missing declared `local` path is replaced
+by a clone; a manual symlink elsewhere still fails closed as broken. Resolution
+also uses an existing `local` checkout directly when the symlink has not been
+created yet, so `--dry-run` and `check` stay offline. While linked, skills
+follow the checkout's working tree, so `ref` applies only to fetched clones. A
+non-git `local` path or a missing `subdir` fails closed.
 
 External sources are opt-in: a skill set without `source` reads local `skills/`
 only. Scope a table-form skill set with `source = "<name>"` (for example
