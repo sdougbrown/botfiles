@@ -238,20 +238,29 @@ func runInstall(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("install: %w", err)
 	}
-	if mode == botfiles.ModeLink && !f.dryRun {
-		linked, err := m.LinkLocalSkillSources()
-		if err != nil {
-			return fmt.Errorf("install: %w", err)
-		}
-		if !f.quiet {
-			for _, name := range linked {
-				fmt.Fprintf(stdout, "link .skill-sources/%s (local)\n", name)
-			}
-		}
-	}
 	resolved, err := m.Resolve(sel)
 	if err != nil {
 		return fmt.Errorf("install: %w", err)
+	}
+	if mode == botfiles.ModeLink && !f.dryRun {
+		linked, err := m.LinkLocalSkillSources(resolved.SkillSources...)
+		if err != nil {
+			return fmt.Errorf("install: %w", err)
+		}
+		if len(linked) > 0 {
+			if !f.quiet {
+				for _, name := range linked {
+					fmt.Fprintf(stdout, "link .skill-sources/%s (local)\n", name)
+				}
+			}
+			resolved, err = m.Resolve(sel)
+			if err != nil {
+				for _, name := range linked {
+					_ = os.Remove(filepath.Join(m.Root(), botfiles.SkillSourcesDir, name))
+				}
+				return fmt.Errorf("install: %w", err)
+			}
+		}
 	}
 
 	opts := botfiles.ApplyOptions{DryRun: f.dryRun, SkipHooks: f.noHooks}

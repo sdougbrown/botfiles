@@ -530,8 +530,9 @@ func (m *Manifest) managedSkillRoots() []string {
 		if err != nil {
 			continue
 		}
-		roots = append(roots, p)
-		if real, err := filepath.EvalSymlinks(p); err == nil && real != p {
+		skillsRoot := filepath.Join(p, filepath.FromSlash(src.EffectiveSubdir()))
+		roots = append(roots, skillsRoot)
+		if real, err := filepath.EvalSymlinks(skillsRoot); err == nil && real != skillsRoot {
 			roots = append(roots, real)
 		}
 	}

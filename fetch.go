@@ -183,17 +183,26 @@ func (m *Manifest) Fetch(opts FetchOptions) (*FetchResult, error) {
 }
 
 // LinkLocalSkillSources creates <root>/.skill-sources/<name> symlinks for
-// declared skill sources whose Local checkout exists. Existing entries and
-// sources without an existing Local checkout are left alone. It never clones
-// or updates repositories. It returns the source names that were linked.
-func (m *Manifest) LinkLocalSkillSources() ([]string, error) {
+// declared skill sources whose Local checkout exists. When sources are named,
+// only those sources are considered; empty means every declared source.
+// Existing entries and sources without an existing Local checkout are left
+// alone. It never clones or updates repositories. It returns the source names
+// that were linked.
+func (m *Manifest) LinkLocalSkillSources(sources ...string) ([]string, error) {
 	if m == nil || m.dir == "" {
 		return nil, errors.New("botfiles: manifest has no directory; load it with Load to link local skill sources")
 	}
+	names, err := m.selectSkillSources(sources)
+	if err != nil {
+		return nil, err
+	}
 	linked := []string{}
-	for _, name := range m.SkillSourceNames() {
+	for _, name := range names {
 		ok, err := m.linkLocalSkillSource(name, false, nil)
 		if err != nil {
+			for _, created := range linked {
+				_ = os.Remove(filepath.Join(m.root, SkillSourcesDir, created))
+			}
 			return nil, err
 		}
 		if ok {
@@ -228,6 +237,15 @@ func (m *Manifest) localSkillCheckout(name string) (path string, ok bool, err er
 	}
 	if _, gitErr := os.Stat(filepath.Join(path, ".git")); gitErr != nil {
 		return "", false, fmt.Errorf("skill_sources.%s: local path %s is not a git repository", name, path)
+	}
+	if subdir := ss.EffectiveSubdir(); subdir != "." {
+		realRepo, rerr := filepath.EvalSymlinks(path)
+		if rerr != nil {
+			return "", false, fmt.Errorf("skill_sources.%s: local path %s: %w", name, path, rerr)
+		}
+		if _, serr := skillSubdirRealPath(realRepo, subdir, filepath.ToSlash(path)); serr != nil {
+			return "", false, fmt.Errorf("skill source %q: %w", name, serr)
+		}
 	}
 	return path, true, nil
 }

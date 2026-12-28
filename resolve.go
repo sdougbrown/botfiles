@@ -254,6 +254,9 @@ type Resolved struct {
 	Composed []Compose
 	// SkillsDirs are the managed home-relative skill directories, sorted.
 	SkillsDirs []string
+	// SkillSources names the external skill sources the selected skill sets
+	// reference, sorted.
+	SkillSources []string
 	// Tools merges [tools], the harness tools, and the variant tools.
 	Tools map[string]string
 	// gates maps a harness layer label to its only_if_exists path.
@@ -343,6 +346,7 @@ func (m *Manifest) Resolve(sel Select) (*Resolved, error) {
 	links := map[string]Link{}
 	compose := map[string]*Compose{}
 	skillsDirs := map[string]bool{}
+	sourcesUsed := map[string]bool{}
 	res.skillsDirLayers = map[string][]string{}
 	res.gates = map[string]string{}
 	for _, name := range sel.Harnesses {
@@ -431,6 +435,9 @@ func (m *Manifest) Resolve(sel Select) (*Resolved, error) {
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", lay.label, err)
 			}
+			if ref.source != "" {
+				sourcesUsed[ref.source] = true
+			}
 			dest := path.Join(skillsDir, ref.name)
 			if prev, ok := links[dest]; ok && prev.Kind != KindSkill {
 				return nil, fmt.Errorf("%s: skill %q wants destination %q already mapped by %s", lay.label, ref.name, dest, prev.Label)
@@ -452,6 +459,7 @@ func (m *Manifest) Resolve(sel Select) (*Resolved, error) {
 		res.Composed = append(res.Composed, c)
 	}
 	res.SkillsDirs = sortedKeys(skillsDirs)
+	res.SkillSources = sortedKeys(sourcesUsed)
 
 	tools := map[string]string{}
 	for k, v := range m.Tools {
@@ -772,28 +780,38 @@ func (m *Manifest) skillSourceRoot(source string) (logicalDir, containmentRoot s
 		return repoPath, realRepo, nil
 	}
 	logicalDir = filepath.Join(repoPath, filepath.FromSlash(subdir))
+	if _, err := skillSubdirRealPath(realRepo, subdir, displayPath); err != nil {
+		return "", "", fmt.Errorf("skill source %q: %w", source, err)
+	}
+	return logicalDir, realRepo, nil
+}
+
+// skillSubdirRealPath resolves a declared subdir inside a repository root and
+// proves it is a directory that stays inside that root. The error omits the
+// source prefix so callers can label it their own way.
+func skillSubdirRealPath(realRepo, subdir, displayBase string) (string, error) {
 	realSkills, err := filepath.EvalSymlinks(filepath.Join(realRepo, filepath.FromSlash(subdir)))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return "", "", fmt.Errorf("skill source %q: subdir %q does not exist in %s", source, subdir, displayPath)
+			return "", fmt.Errorf("subdir %q does not exist in %s", subdir, displayBase)
 		}
-		return "", "", fmt.Errorf("skill source %q: subdir %q: %w", source, subdir, err)
+		return "", fmt.Errorf("subdir %q: %w", subdir, err)
 	}
 	inside, err := isInside(realRepo, realSkills)
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	if !inside {
-		return "", "", fmt.Errorf("skill source %q: subdir %q resolves outside the repository (%s)", source, subdir, realSkills)
+		return "", fmt.Errorf("subdir %q resolves outside the repository (%s)", subdir, realSkills)
 	}
 	sinfo, err := os.Stat(realSkills)
 	if err != nil {
-		return "", "", fmt.Errorf("skill source %q: subdir %q: %w", source, subdir, err)
+		return "", fmt.Errorf("subdir %q: %w", subdir, err)
 	}
 	if !sinfo.IsDir() {
-		return "", "", fmt.Errorf("skill source %q: subdir %q is not a directory", source, subdir)
+		return "", fmt.Errorf("subdir %q is not a directory", subdir)
 	}
-	return logicalDir, realRepo, nil
+	return realSkills, nil
 }
 
 func (m *Manifest) skillSourcePath(ref skillRef) (linkSource, containmentRoot string, err error) {

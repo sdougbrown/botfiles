@@ -845,6 +845,16 @@ skill_sets = ["core", "umpire"]
 	if gotSources[".agents/skills/umpire"] != wantSource {
 		t.Fatalf("fallback source = %q, want %q", gotSources[".agents/skills/umpire"], wantSource)
 	}
+	if got := strings.Join(res.SkillSources, ","); got != "umpire" {
+		t.Fatalf("Resolved.SkillSources = %q, want umpire", got)
+	}
+	fallbackCopyHome := t.TempDir()
+	if _, err := res.Apply(fallbackCopyHome, ModeCopy, ApplyOptions{}); err != nil {
+		t.Fatalf("Apply copy from fallback: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(fallbackCopyHome, ".agents", "skills", "umpire", "SKILL.md")); err != nil || string(data) != "live-umpire\n" {
+		t.Fatalf("fallback copied skill = %q, %v", string(data), err)
+	}
 
 	// Dry-run fetch reports the link without creating .skill-sources.
 	dres, err := m.Fetch(FetchOptions{DryRun: true})
@@ -976,6 +986,50 @@ local = "`+filepath.ToSlash(notRepo)+`"
 		t.Fatalf("Fetch with non-git local = %v, want not a git repository", err)
 	}
 
+	// Filtering by selected source skips an invalid unselected source.
+	rootFiltered := newTree(t, map[string]string{})
+	mFiltered := writeManifest(t, rootFiltered, `
+version = 1
+
+[skill_sources.good]
+repo = "github:example/good"
+local = "`+filepath.ToSlash(devRepo)+`"
+
+[skill_sources.bad]
+repo = "github:example/bad"
+local = "`+filepath.ToSlash(notRepo)+`"
+`)
+	linked, err := mFiltered.LinkLocalSkillSources("good")
+	if err != nil {
+		t.Fatalf("LinkLocalSkillSources selected good: %v", err)
+	}
+	if len(linked) != 1 || linked[0] != "good" {
+		t.Fatalf("linked = %v, want [good]", linked)
+	}
+	if _, err := os.Lstat(filepath.Join(rootFiltered, SkillSourcesDir, "bad")); !os.IsNotExist(err) {
+		t.Fatalf("unselected bad source was linked: %v", err)
+	}
+
+	// A later source failure rolls back earlier links from the same call.
+	rootRollback := newTree(t, map[string]string{})
+	mRollback := writeManifest(t, rootRollback, `
+version = 1
+
+[skill_sources.aaa]
+repo = "github:example/aaa"
+local = "`+filepath.ToSlash(devRepo)+`"
+
+[skill_sources.zzz]
+repo = "github:example/zzz"
+local = "`+filepath.ToSlash(notRepo)+`"
+`)
+	if _, err := mRollback.LinkLocalSkillSources(); err == nil {
+		t.Fatal("LinkLocalSkillSources accepted a non-git second source")
+	}
+	if _, err := os.Lstat(filepath.Join(rootRollback, SkillSourcesDir, "aaa")); !os.IsNotExist(err) {
+		t.Fatalf("failed LinkLocalSkillSources left aaa behind: %v", err)
+	}
+
 	// Local repo missing declared subdir fails and leaves no symlink behind.
 	rootMissing := newTree(t, map[string]string{})
 	mMissing := writeManifest(t, rootMissing, `
@@ -986,6 +1040,9 @@ repo = "github:example/ext"
 subdir = "nope"
 local = "`+filepath.ToSlash(devRepo)+`"
 `)
+	if _, err := mMissing.Fetch(FetchOptions{DryRun: true}); err == nil || !strings.Contains(err.Error(), "subdir") {
+		t.Fatalf("Fetch dry-run with missing local subdir = %v, want subdir error", err)
+	}
 	if _, err := mMissing.Fetch(FetchOptions{}); err == nil || !strings.Contains(err.Error(), "subdir") {
 		t.Fatalf("Fetch with missing local subdir = %v, want subdir error", err)
 	}
@@ -1009,7 +1066,7 @@ version = 1
 repo = "github:example/ext"
 local = "`+filepath.ToSlash(devRepo)+`"
 `)
-	linked, err := mExisting.LinkLocalSkillSources()
+	linked, err = mExisting.LinkLocalSkillSources()
 	if err != nil {
 		t.Fatalf("LinkLocalSkillSources: %v", err)
 	}
@@ -1045,5 +1102,76 @@ local = "`+filepath.ToSlash(devRepo)+`"
 	linked, err = mLink.LinkLocalSkillSources()
 	if err != nil || len(linked) != 0 {
 		t.Fatalf("second LinkLocalSkillSources = %v, %v; want none", linked, err)
+	}
+}
+
+func TestSkillSourcesLocalFallbackPruneAndManualLinkKept(t *testing.T) {
+	devRepo, _ := initGitSkillRepo(t, map[string]string{
+		"skills/umpire/SKILL.md": "local-umpire\n",
+		"other/notes/SKILL.md":   "outside-subdir\n",
+	})
+	root := newTree(t, map[string]string{
+		"skills/core/SKILL.md": "core\n",
+	})
+	m := writeManifest(t, root, `
+version = 1
+
+[skill_sources.umpire]
+repo = "github:umpire-tools/umpire-skills"
+local = "`+filepath.ToSlash(devRepo)+`"
+
+[skill_sets]
+core = ["core"]
+umpire = { source = "umpire", include = ["*"] }
+
+[shared]
+skills_dir = ".agents/skills"
+skill_sets = ["core", "umpire"]
+`)
+
+	res, err := m.Resolve(Select{})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	home := t.TempDir()
+	if _, err := res.Apply(home, ModeLink, ApplyOptions{}); err != nil {
+		t.Fatalf("Apply link: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, SkillSourcesDir, "umpire")); !os.IsNotExist(err) {
+		t.Fatalf("expected no materialized symlink, got %v", err)
+	}
+	if findings := Check(m, CheckOptions{TargetHome: home}); len(findings) != 0 {
+		t.Fatalf("Check after fallback link install = %+v, want empty", findings)
+	}
+
+	// A manual symlink inside the managed skills dir but outside the source's
+	// declared subdir is not botfiles-managed and must survive pruning.
+	manualTarget := filepath.Join(devRepo, "other", "notes")
+	if err := os.Symlink(manualTarget, filepath.Join(home, ".agents", "skills", "manual")); err != nil {
+		t.Fatal(err)
+	}
+	narrow, err := m.Resolve(Select{SkillSetsOverride: []string{"core"}})
+	if err != nil {
+		t.Fatalf("Resolve narrow: %v", err)
+	}
+	findings := Check(m, CheckOptions{TargetHome: home, SkillSetsOverride: []string{"core"}})
+	stale := false
+	for _, f := range findings {
+		if f.Level == "warning" && f.Where == ".agents/skills" && strings.Contains(f.Message, "umpire") {
+			stale = true
+		}
+	}
+	if !stale {
+		t.Fatalf("Check missed stale fallback link: %+v", findings)
+	}
+	out, err := narrow.Apply(home, ModeLink, ApplyOptions{})
+	if err != nil {
+		t.Fatalf("Apply narrow: %v", err)
+	}
+	if len(out.Pruned) != 1 || out.Pruned[0] != ".agents/skills/umpire" {
+		t.Fatalf("pruned = %v, want [.agents/skills/umpire]", out.Pruned)
+	}
+	if _, err := os.Lstat(filepath.Join(home, ".agents", "skills", "manual")); err != nil {
+		t.Errorf("manual symlink outside source subdir was pruned: %v", err)
 	}
 }

@@ -486,6 +486,8 @@ func TestCLIInstallAutoLinksLocalSkillSource(t *testing.T) {
 	manifest := strings.Replace(cliManifest, "skill_sets = [\"core\"]", "skill_sets = [\"core\", \"ext\"]", 1)
 	manifest = strings.Replace(manifest, "review = [\"review\"]", "review = [\"review\"]\next = { source = \"ext\", include = [\"*\"] }", 1)
 	manifest += "\n[skill_sources.ext]\nrepo = \"github:example/ext\"\nlocal = \"" + filepath.ToSlash(devRepo) + "\"\n"
+	notRepo := t.TempDir()
+	manifest += "\n[skill_sources.broken]\nrepo = \"github:example/broken\"\nlocal = \"" + filepath.ToSlash(notRepo) + "\"\n"
 	if err := os.WriteFile(filepath.Join(root, "botfiles.toml"), []byte(manifest), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -519,6 +521,9 @@ func TestCLIInstallAutoLinksLocalSkillSource(t *testing.T) {
 	}
 	if filepath.Clean(target) != filepath.Clean(devRepo) {
 		t.Errorf("target = %q, want %q", target, devRepo)
+	}
+	if _, err := os.Lstat(filepath.Join(root, ".skill-sources", "broken")); !os.IsNotExist(err) {
+		t.Fatalf("unselected broken source was linked: %v", err)
 	}
 	data, err := os.ReadFile(filepath.Join(home, ".agents", "skills", "ext", "SKILL.md"))
 	if err != nil || string(data) != "ext\n" {
