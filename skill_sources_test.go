@@ -1422,3 +1422,62 @@ local = "`+filepath.ToSlash(devRepo)+`"
 		t.Fatalf("LinkLocalSkillSources wrote into symlinked base: %v", err)
 	}
 }
+
+func TestSkillSourcesRemovedLocalCheckoutStaleLinkPruned(t *testing.T) {
+	devRepo, _ := initGitSkillRepo(t, map[string]string{
+		"skills/umpire/SKILL.md": "local-umpire\n",
+	})
+	root := newTree(t, map[string]string{
+		"skills/core/SKILL.md": "core\n",
+	})
+	m := writeManifest(t, root, `
+version = 1
+
+[skill_sources.umpire]
+repo = "github:umpire-tools/umpire-skills"
+local = "`+filepath.ToSlash(devRepo)+`"
+
+[skill_sets]
+core = ["core"]
+umpire = { source = "umpire", include = ["*"] }
+
+[shared]
+skills_dir = ".agents/skills"
+skill_sets = ["core", "umpire"]
+`)
+	res, err := m.Resolve(Select{})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	home := t.TempDir()
+	if _, err := res.Apply(home, ModeLink, ApplyOptions{}); err != nil {
+		t.Fatalf("Apply link: %v", err)
+	}
+	if err := os.RemoveAll(devRepo); err != nil {
+		t.Fatal(err)
+	}
+	findings := Check(m, CheckOptions{TargetHome: home, SkillSetsOverride: []string{"core"}})
+	stale := false
+	for _, f := range findings {
+		if f.Level == "warning" && f.Where == ".agents/skills" && strings.Contains(f.Message, "umpire") {
+			stale = true
+		}
+	}
+	if !stale {
+		t.Fatalf("Check missed stale link into removed local checkout: %+v", findings)
+	}
+	narrow, err := m.Resolve(Select{SkillSetsOverride: []string{"core"}})
+	if err != nil {
+		t.Fatalf("Resolve narrow: %v", err)
+	}
+	out, err := narrow.Apply(home, ModeLink, ApplyOptions{})
+	if err != nil {
+		t.Fatalf("Apply narrow: %v", err)
+	}
+	if len(out.Pruned) != 1 || out.Pruned[0] != ".agents/skills/umpire" {
+		t.Fatalf("pruned = %v, want [.agents/skills/umpire]", out.Pruned)
+	}
+	if _, err := os.Lstat(filepath.Join(home, ".agents", "skills", "umpire")); !os.IsNotExist(err) {
+		t.Fatalf("dangling link into removed local checkout survived prune: %v", err)
+	}
+}
