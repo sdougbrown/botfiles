@@ -488,7 +488,7 @@ func (r *Resolved) pruneSkills(home, skillsDir string, p *Plan, opts ApplyOption
 		return nil, fmt.Errorf("prune %s: %w", skillsDir, err)
 	}
 	keep := p.keepSkills[skillsDir]
-	managedRoots := managedSkillRoots(r.Manifest.root)
+	managedRoots := r.Manifest.managedSkillRoots()
 	pruned := []string{}
 	for _, entry := range entries {
 		if keep[entry.Name()] {
@@ -516,11 +516,26 @@ func (r *Resolved) pruneSkills(home, skillsDir string, p *Plan, opts ApplyOption
 	return pruned, nil
 }
 
-func managedSkillRoots(manifestRoot string) []string {
-	return []string{
-		filepath.Join(manifestRoot, "skills"),
-		filepath.Join(manifestRoot, SkillSourcesDir),
+func (m *Manifest) managedSkillRoots() []string {
+	roots := []string{
+		filepath.Join(m.root, "skills"),
+		filepath.Join(m.root, SkillSourcesDir),
 	}
+	for _, name := range m.SkillSourceNames() {
+		src := m.SkillSources[name]
+		if src == nil || src.Local == "" {
+			continue
+		}
+		p, err := src.expandedLocal()
+		if err != nil {
+			continue
+		}
+		roots = append(roots, p)
+		if real, err := filepath.EvalSymlinks(p); err == nil && real != p {
+			roots = append(roots, real)
+		}
+	}
+	return roots
 }
 
 // linkTargetsManagedSkills reports whether one symlink's target lies inside a

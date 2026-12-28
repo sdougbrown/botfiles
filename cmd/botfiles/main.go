@@ -238,6 +238,17 @@ func runInstall(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("install: %w", err)
 	}
+	if mode == botfiles.ModeLink && !f.dryRun {
+		linked, err := m.LinkLocalSkillSources()
+		if err != nil {
+			return fmt.Errorf("install: %w", err)
+		}
+		if !f.quiet {
+			for _, name := range linked {
+				fmt.Fprintf(stdout, "link .skill-sources/%s (local)\n", name)
+			}
+		}
+	}
 	resolved, err := m.Resolve(sel)
 	if err != nil {
 		return fmt.Errorf("install: %w", err)
@@ -380,16 +391,16 @@ func runFetch(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("fetch: %w", err)
 	}
-	if len(res.Cloned) == 0 && len(res.Updated) == 0 && len(res.Skipped) == 0 {
+	if len(res.Cloned) == 0 && len(res.Updated) == 0 && len(res.Linked) == 0 && len(res.Skipped) == 0 {
 		fmt.Fprintln(stdout, "no skill sources declared")
 		return nil
 	}
 	if f.dryRun {
-		fmt.Fprintf(stdout, "dry run: %d clone(s), %d update(s), %d skipped\n",
-			len(res.Cloned), len(res.Updated), len(res.Skipped))
+		fmt.Fprintf(stdout, "dry run: %d clone(s), %d update(s), %d link(s), %d skipped\n",
+			len(res.Cloned), len(res.Updated), len(res.Linked), len(res.Skipped))
 	} else {
-		fmt.Fprintf(stdout, "fetched: %d cloned, %d updated, %d skipped\n",
-			len(res.Cloned), len(res.Updated), len(res.Skipped))
+		fmt.Fprintf(stdout, "fetched: %d cloned, %d updated, %d linked, %d skipped\n",
+			len(res.Cloned), len(res.Updated), len(res.Linked), len(res.Skipped))
 	}
 	return nil
 }

@@ -738,10 +738,25 @@ func (m *Manifest) skillSourceRoot(source string) (logicalDir, containmentRoot s
 		return "", "", fmt.Errorf("unknown skill source %q", source)
 	}
 	repoPath := filepath.Join(m.root, SkillSourcesDir, source)
+	displayPath := filepath.ToSlash(filepath.Join(m.dir, SkillSourcesDir, source))
+	usedLocal := false
+	if _, lerr := os.Lstat(repoPath); errors.Is(lerr, os.ErrNotExist) {
+		localPath, ok, cerr := m.localSkillCheckout(source)
+		if cerr != nil {
+			return "", "", cerr
+		}
+		if ok {
+			repoPath = localPath
+			displayPath = filepath.ToSlash(localPath)
+			usedLocal = true
+		}
+	} else if lerr != nil {
+		return "", "", fmt.Errorf("skill source %q: %w", source, lerr)
+	}
 	realRepo, err := filepath.EvalSymlinks(repoPath)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return "", "", fmt.Errorf("skill source %q is not fetched at %s (run 'botfiles fetch')", source, filepath.ToSlash(filepath.Join(m.dir, SkillSourcesDir, source)))
+		if errors.Is(err, os.ErrNotExist) && !usedLocal {
+			return "", "", fmt.Errorf("skill source %q is not fetched at %s (run 'botfiles fetch')", source, displayPath)
 		}
 		return "", "", fmt.Errorf("skill source %q: %w", source, err)
 	}
@@ -760,7 +775,7 @@ func (m *Manifest) skillSourceRoot(source string) (logicalDir, containmentRoot s
 	realSkills, err := filepath.EvalSymlinks(filepath.Join(realRepo, filepath.FromSlash(subdir)))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return "", "", fmt.Errorf("skill source %q: subdir %q does not exist in %s", source, subdir, filepath.ToSlash(filepath.Join(m.dir, SkillSourcesDir, source)))
+			return "", "", fmt.Errorf("skill source %q: subdir %q does not exist in %s", source, subdir, displayPath)
 		}
 		return "", "", fmt.Errorf("skill source %q: subdir %q: %w", source, subdir, err)
 	}
