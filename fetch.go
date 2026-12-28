@@ -28,6 +28,9 @@ type FetchResult struct {
 	Cloned []string
 	// Updated lists source names that were fetched and checked out.
 	Updated []string
+	// Linked lists source names linked to their declared Local checkout (or
+	// that would be linked, for a dry run).
+	Linked []string
 	// Skipped lists source names left alone (such as local symlink checkouts).
 	Skipped []string
 }
@@ -50,9 +53,10 @@ func ResolveRepoURL(repo string) string {
 }
 
 // Fetch materializes declared [skill_sources] repositories under
-// <root>/.skill-sources/<name>. Existing symlinks at that path are treated as
-// local developer checkouts and left untouched; real repositories are fetched
-// and checked out to the declared ref.
+// <root>/.skill-sources/<name>. A live symlink at that path is treated as a
+// local checkout and skipped. A dangling symlink to a missing declared Local
+// path is replaced by a clone; real repositories are fetched and checked out
+// to the declared ref.
 func (m *Manifest) Fetch(opts FetchOptions) (*FetchResult, error) {
 	if m == nil || m.dir == "" {
 		return nil, errors.New("botfiles: manifest has no directory; load it with Load to fetch")
@@ -68,15 +72,8 @@ func (m *Manifest) Fetch(opts FetchOptions) (*FetchResult, error) {
 	}
 
 	baseDir := filepath.Join(m.root, SkillSourcesDir)
-	if info, lerr := os.Lstat(baseDir); lerr == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("botfiles: %s is a symlink; requires a real directory", baseDir)
-		}
-		if !info.IsDir() {
-			return nil, fmt.Errorf("botfiles: %s exists and is not a directory", baseDir)
-		}
-	} else if !errors.Is(lerr, os.ErrNotExist) {
-		return nil, fmt.Errorf("botfiles: stat %s: %w", baseDir, lerr)
+	if err := m.ensureSkillSourcesBaseDir(); err != nil {
+		return nil, err
 	}
 
 	for _, name := range names {
@@ -85,6 +82,23 @@ func (m *Manifest) Fetch(opts FetchOptions) (*FetchResult, error) {
 		dest := filepath.Join(baseDir, name)
 
 		info, err := os.Lstat(dest)
+		if err == nil && info.Mode()&os.ModeSymlink != 0 {
+			if _, serr := os.Stat(dest); serr != nil && src.Local != "" {
+				if localPath, lerr := src.expandedLocal(); lerr == nil && localPath != "" {
+					if target, rerr := os.Readlink(dest); rerr == nil && filepath.Clean(target) == localPath {
+						if opts.DryRun {
+							res.Cloned = append(res.Cloned, name)
+							res.logf(opts, "would replace stale local link %s (%s)", name, formatSourceRef(url, src.Ref))
+							continue
+						}
+						if rmErr := os.Remove(dest); rmErr != nil {
+							return nil, fmt.Errorf("skill_sources.%s: remove stale local link %s: %w", name, dest, rmErr)
+						}
+						info, err = os.Lstat(dest)
+					}
+				}
+			}
+		}
 		switch {
 		case err == nil && info.Mode()&os.ModeSymlink != 0:
 			target, rerr := os.Readlink(dest)
@@ -101,6 +115,14 @@ func (m *Manifest) Fetch(opts FetchOptions) (*FetchResult, error) {
 			res.logf(opts, "skip %s (local symlink -> %s)", name, target)
 
 		case errors.Is(err, os.ErrNotExist):
+			linked, lerr := m.linkLocalSkillSource(name, opts.DryRun, opts.Logf)
+			if lerr != nil {
+				return nil, lerr
+			}
+			if linked {
+				res.Linked = append(res.Linked, name)
+				continue
+			}
 			if opts.DryRun {
 				res.Cloned = append(res.Cloned, name)
 				res.logf(opts, "would clone %s (%s)", name, formatSourceRef(url, src.Ref))
@@ -166,8 +188,182 @@ func (m *Manifest) Fetch(opts FetchOptions) (*FetchResult, error) {
 
 	sort.Strings(res.Cloned)
 	sort.Strings(res.Updated)
+	sort.Strings(res.Linked)
 	sort.Strings(res.Skipped)
 	return res, nil
+}
+
+// LinkLocalSkillSources creates <root>/.skill-sources/<name> symlinks for
+// declared skill sources whose Local checkout exists. When sources are named,
+// only those sources are considered; empty means every declared source.
+// Existing entries and sources without an existing Local checkout are left
+// alone. It never clones or updates repositories. It returns the source names
+// that were linked.
+func (m *Manifest) LinkLocalSkillSources(sources ...string) ([]string, error) {
+	if m == nil || m.dir == "" {
+		return nil, errors.New("botfiles: manifest has no directory; load it with Load to link local skill sources")
+	}
+	names, err := m.selectSkillSources(sources)
+	if err != nil {
+		return nil, err
+	}
+	if len(names) == 0 {
+		return []string{}, nil
+	}
+	linked := []string{}
+	for _, name := range names {
+		ok, err := m.linkLocalSkillSource(name, false, nil)
+		if err != nil {
+			_ = m.RemoveSkillSourceLinks(linked...)
+			return nil, err
+		}
+		if ok {
+			linked = append(linked, name)
+		}
+	}
+	sort.Strings(linked)
+	return linked, nil
+}
+
+// RemoveSkillSourceLinks removes <root>/.skill-sources/<name> symlinks that
+// point at the source's declared Local checkout. Real entries and links to other
+// paths are left alone.
+func (m *Manifest) RemoveSkillSourceLinks(names ...string) error {
+	if m == nil || m.dir == "" {
+		return errors.New("botfiles: manifest has no directory; load it with Load to remove skill source links")
+	}
+	for _, name := range names {
+		src, ok := m.SkillSources[name]
+		if !ok {
+			return fmt.Errorf("botfiles: unknown skill source %q (declared: %s)", name, strings.Join(m.SkillSourceNames(), ", "))
+		}
+		if src == nil || src.Local == "" {
+			continue
+		}
+		localPath, err := src.expandedLocal()
+		if err != nil {
+			return fmt.Errorf("skill_sources.%s: %w", name, err)
+		}
+		dest := filepath.Join(m.root, SkillSourcesDir, name)
+		info, err := os.Lstat(dest)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("skill_sources.%s: stat %s: %w", name, dest, err)
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			continue
+		}
+		target, err := os.Readlink(dest)
+		if err != nil {
+			return fmt.Errorf("skill_sources.%s: read symlink %s: %w", name, dest, err)
+		}
+		if filepath.Clean(target) != localPath {
+			continue
+		}
+		if err := os.Remove(dest); err != nil {
+			return fmt.Errorf("skill_sources.%s: remove %s: %w", name, dest, err)
+		}
+	}
+	return nil
+}
+
+// ensureSkillSourcesBaseDir rejects a .skill-sources entry that cannot hold
+// real source links. It does not create the directory.
+func (m *Manifest) ensureSkillSourcesBaseDir() error {
+	baseDir := filepath.Join(m.root, SkillSourcesDir)
+	if info, err := os.Lstat(baseDir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("botfiles: %s is a symlink; requires a real directory", baseDir)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("botfiles: %s exists and is not a directory", baseDir)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("botfiles: stat %s: %w", baseDir, err)
+	}
+	return nil
+}
+
+// localSkillCheckout reports whether a declared Local checkout exists and is a
+// git repository. A missing path reports ok=false so callers fall back to the
+// fetched source; other problems fail closed.
+func (m *Manifest) localSkillCheckout(name string) (path string, ok bool, err error) {
+	ss, declared := m.SkillSources[name]
+	if !declared || ss == nil || ss.Local == "" {
+		return "", false, nil
+	}
+	path, err = ss.expandedLocal()
+	if err != nil {
+		return "", false, fmt.Errorf("skill_sources.%s: %w", name, err)
+	}
+	info, statErr := os.Stat(path)
+	if errors.Is(statErr, os.ErrNotExist) {
+		return path, false, nil
+	}
+	if statErr != nil {
+		return "", false, fmt.Errorf("skill_sources.%s: local path %s: %w", name, path, statErr)
+	}
+	if !info.IsDir() {
+		return "", false, fmt.Errorf("skill_sources.%s: local path %s is not a directory", name, path)
+	}
+	if _, gitErr := os.Stat(filepath.Join(path, ".git")); gitErr != nil {
+		return "", false, fmt.Errorf("skill_sources.%s: local path %s is not a git repository", name, path)
+	}
+	if subdir := ss.EffectiveSubdir(); subdir != "." {
+		realRepo, rerr := filepath.EvalSymlinks(path)
+		if rerr != nil {
+			return "", false, fmt.Errorf("skill_sources.%s: local path %s: %w", name, path, rerr)
+		}
+		if _, serr := skillSubdirRealPath(realRepo, subdir, filepath.ToSlash(path)); serr != nil {
+			return "", false, fmt.Errorf("skill source %q: %w", name, serr)
+		}
+	}
+	return path, true, nil
+}
+
+// linkLocalSkillSource links <root>/.skill-sources/<name> to the declared Local
+// checkout when that checkout exists and the destination is absent. It reports
+// whether it linked (or, with dryRun, would link) the source.
+func (m *Manifest) linkLocalSkillSource(name string, dryRun bool, logf func(string, ...any)) (bool, error) {
+	localPath, ok, err := m.localSkillCheckout(name)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, nil
+	}
+	dest := filepath.Join(m.root, SkillSourcesDir, name)
+	if _, err := os.Lstat(dest); err == nil {
+		return false, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("skill_sources.%s: stat %s: %w", name, dest, err)
+	}
+	if dryRun {
+		if logf != nil {
+			logf("would link %s (local -> %s)", name, localPath)
+		}
+		return true, nil
+	}
+	if err := m.ensureSkillSourcesBaseDir(); err != nil {
+		return false, err
+	}
+	baseDir := filepath.Join(m.root, SkillSourcesDir)
+	if err := os.MkdirAll(baseDir, 0o755); err != nil {
+		return false, fmt.Errorf("skill_sources.%s: create %s: %w", name, baseDir, err)
+	}
+	if err := os.Symlink(localPath, dest); err != nil {
+		return false, fmt.Errorf("skill_sources.%s: link %s -> %s: %w", name, dest, localPath, err)
+	}
+	if _, _, err := m.skillSourceRoot(name); err != nil {
+		_ = os.Remove(dest)
+		return false, err
+	}
+	if logf != nil {
+		logf("link %s (local -> %s)", name, localPath)
+	}
+	return true, nil
 }
 
 func (m *Manifest) selectSkillSources(requested []string) ([]string, error) {

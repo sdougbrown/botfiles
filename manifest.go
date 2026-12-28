@@ -49,11 +49,13 @@ type Manifest struct {
 }
 
 // SkillSource is one [skill_sources.<name>] table: an external git repository
-// supplying skills under Subdir (default "skills").
+// supplying skills under Subdir (default "skills"). Local optionally names a
+// local checkout to symlink into <root>/.skill-sources/<name> when it exists.
 type SkillSource struct {
 	Repo   string `toml:"repo"`
 	Ref    string `toml:"ref"`
 	Subdir string `toml:"subdir"`
+	Local  string `toml:"local"`
 }
 
 // EffectiveSubdir returns the repository-relative skills directory, defaulting
@@ -63,6 +65,30 @@ func (s *SkillSource) EffectiveSubdir() string {
 		return "skills"
 	}
 	return s.Subdir
+}
+
+// expandedLocal resolves Local into a clean absolute path, expanding a leading
+// ~ or ~/ against the current user's home directory.
+func (s *SkillSource) expandedLocal() (string, error) {
+	if s == nil || s.Local == "" {
+		return "", nil
+	}
+	p := s.Local
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("expand local path %q: %w", p, err)
+		}
+		if p == "~" {
+			p = home
+		} else {
+			p = filepath.Join(home, filepath.FromSlash(strings.TrimPrefix(p, "~/")))
+		}
+	}
+	if !filepath.IsAbs(p) {
+		return "", fmt.Errorf("local path %q must be absolute or start with ~/", s.Local)
+	}
+	return filepath.Clean(p), nil
 }
 
 // Layer holds the fields shared by [shared] and [harnesses.<name>].
@@ -561,6 +587,32 @@ func (s *SkillSource) validate(name string) error {
 		if err := validateSourcePath(s.Subdir); err != nil {
 			return fmt.Errorf("%s: subdir: %w", label, err)
 		}
+	}
+	if s.Local != "" {
+		if err := validateLocalPath(s.Local); err != nil {
+			return fmt.Errorf("%s: local: %w", label, err)
+		}
+	}
+	return nil
+}
+
+func validateLocalPath(local string) error {
+	if strings.TrimSpace(local) == "" {
+		return errors.New("path is empty")
+	}
+	if !utf8.ValidString(local) {
+		return fmt.Errorf("%q is not valid UTF-8", local)
+	}
+	for _, r := range local {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("%q contains a control character", local)
+		}
+	}
+	if strings.HasPrefix(local, "-") {
+		return fmt.Errorf("%q must not start with '-'", local)
+	}
+	if local != "~" && !strings.HasPrefix(local, "~/") && !filepath.IsAbs(local) {
+		return fmt.Errorf("%q must be absolute or start with ~/", local)
 	}
 	return nil
 }

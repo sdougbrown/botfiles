@@ -472,9 +472,10 @@ func (r *Resolved) applyLink(home, dest string, link Link, mode Mode, opts Apply
 	return nil
 }
 
-// pruneSkills removes orphan symlinks inside one managed skills directory. Only
-// symlinks targeting <root>/skills or <root>/.skill-sources are candidates, so
-// regular files, directories, and links elsewhere are never touched.
+// pruneSkills removes orphan symlinks inside one managed skills directory.
+// Symlinks targeting <root>/skills, <root>/.skill-sources, or a declared local
+// checkout's skills directory are candidates; regular files, directories, and
+// links elsewhere are never touched.
 func (r *Resolved) pruneSkills(home, skillsDir string, p *Plan, opts ApplyOptions, res *Result) ([]string, error) {
 	target := filepath.Join(home, filepath.FromSlash(skillsDir))
 	if err := rejectSymlinkAncestors(home, target); err != nil {
@@ -488,7 +489,7 @@ func (r *Resolved) pruneSkills(home, skillsDir string, p *Plan, opts ApplyOption
 		return nil, fmt.Errorf("prune %s: %w", skillsDir, err)
 	}
 	keep := p.keepSkills[skillsDir]
-	managedRoots := managedSkillRoots(r.Manifest.root)
+	managedRoots := r.Manifest.managedSkillRoots()
 	pruned := []string{}
 	for _, entry := range entries {
 		if keep[entry.Name()] {
@@ -516,17 +517,48 @@ func (r *Resolved) pruneSkills(home, skillsDir string, p *Plan, opts ApplyOption
 	return pruned, nil
 }
 
-func managedSkillRoots(manifestRoot string) []string {
-	return []string{
-		filepath.Join(manifestRoot, "skills"),
-		filepath.Join(manifestRoot, SkillSourcesDir),
+func (m *Manifest) managedSkillRoots() []string {
+	roots := []string{
+		filepath.Join(m.root, "skills"),
+		filepath.Join(m.root, SkillSourcesDir),
 	}
+	for _, name := range m.SkillSourceNames() {
+		src := m.SkillSources[name]
+		if src == nil || src.Local == "" {
+			continue
+		}
+		p, ok, err := m.localSkillCheckout(name)
+		if err != nil {
+			continue
+		}
+		subdir := src.EffectiveSubdir()
+		skillsRoot := filepath.Join(p, filepath.FromSlash(subdir))
+		roots = append(roots, skillsRoot)
+		if !ok {
+			continue
+		}
+		realRepo, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			continue
+		}
+		if subdir == "." {
+			if realRepo != skillsRoot {
+				roots = append(roots, realRepo)
+			}
+			continue
+		}
+		if real, err := skillSubdirRealPath(realRepo, subdir, filepath.ToSlash(p)); err == nil && real != skillsRoot {
+			roots = append(roots, real)
+		}
+	}
+	return roots
 }
 
 // linkTargetsManagedSkills reports whether one symlink's target lies inside a
-// botfiles-managed skills tree (<root>/skills or <root>/.skill-sources). Both
-// the literal target and the resolved target are checked so dangling links and
-// links chained through a local skill-source symlink are still recognized.
+// botfiles-managed skills tree (<root>/skills, <root>/.skill-sources, or a
+// declared local checkout's skills directory). Both the literal target and the
+// resolved target are checked so dangling links and links chained through a
+// local skill-source symlink are still recognized.
 func linkTargetsManagedSkills(roots []string, linkDir, name string) bool {
 	full := filepath.Join(linkDir, name)
 	info, err := os.Lstat(full)

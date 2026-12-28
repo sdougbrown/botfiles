@@ -428,7 +428,7 @@ ref = "main"
 	if err != nil {
 		t.Fatalf("fetch ext: %v", err)
 	}
-	if !strings.Contains(stdout, "fetched: 0 cloned, 0 updated, 1 skipped") {
+	if !strings.Contains(stdout, "fetched: 0 cloned, 0 updated, 0 linked, 1 skipped") {
 		t.Errorf("stdout = %q", stdout)
 	}
 
@@ -467,5 +467,97 @@ ref = "main"
 	// Unknown source fails closed.
 	if _, _, err := runCLI(t, "fetch", "--source", root, "ghost"); err == nil {
 		t.Fatal("fetch accepted unknown source")
+	}
+}
+
+func TestCLIInstallAutoLinksLocalSkillSource(t *testing.T) {
+	root := cliFixture(t)
+	devRepo := t.TempDir()
+	skillFile := filepath.Join(devRepo, "skills", "ext", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(skillFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(skillFile, []byte("ext\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(devRepo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := strings.Replace(cliManifest, "skill_sets = [\"core\"]", "skill_sets = [\"core\", \"ext\"]", 1)
+	manifest = strings.Replace(manifest, "review = [\"review\"]", "review = [\"review\"]\next = { source = \"ext\", include = [\"*\"] }", 1)
+	manifest += "\n[skill_sources.ext]\nrepo = \"github:example/ext\"\nlocal = \"" + filepath.ToSlash(devRepo) + "\"\n"
+	notRepo := t.TempDir()
+	manifest += "\n[skill_sources.broken]\nrepo = \"github:example/broken\"\nlocal = \"" + filepath.ToSlash(notRepo) + "\"\n"
+	if err := os.WriteFile(filepath.Join(root, "botfiles.toml"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dry run resolves the local checkout without creating .skill-sources.
+	dryHome := filepath.Join(t.TempDir(), "home")
+	if _, _, err := runCLI(t, "install", "--source", root, "--harnesses", "poo",
+		"--link", "--target", dryHome, "--dry-run",
+		"--state-file", filepath.Join(t.TempDir(), "state.json")); err != nil {
+		t.Fatalf("dry-run install with local source: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".skill-sources")); !os.IsNotExist(err) {
+		t.Fatalf("dry-run install created .skill-sources: %v", err)
+	}
+
+	// A real link install materializes .skill-sources/ext and links the skill.
+	home := t.TempDir()
+	stdout, _, err := runCLI(t, "install", "--source", root, "--harnesses", "poo",
+		"--link", "--target", home,
+		"--state-file", filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	if !strings.Contains(stdout, "link .skill-sources/ext (local)") {
+		t.Errorf("stdout = %q", stdout)
+	}
+	extLink := filepath.Join(root, ".skill-sources", "ext")
+	target, err := os.Readlink(extLink)
+	if err != nil {
+		t.Fatalf("read .skill-sources/ext: %v", err)
+	}
+	if filepath.Clean(target) != filepath.Clean(devRepo) {
+		t.Errorf("target = %q, want %q", target, devRepo)
+	}
+	if _, err := os.Lstat(filepath.Join(root, ".skill-sources", "broken")); !os.IsNotExist(err) {
+		t.Fatalf("unselected broken source was linked: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(home, ".agents", "skills", "ext", "SKILL.md"))
+	if err != nil || string(data) != "ext\n" {
+		t.Fatalf("linked ext skill = %q, %v", string(data), err)
+	}
+}
+
+func TestCLIInstallLinkAllowsSymlinkedBaseDirWithoutLocal(t *testing.T) {
+	root := cliFixture(t)
+	shared := t.TempDir()
+	skillFile := filepath.Join(shared, "ext", "skills", "ext", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(skillFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(skillFile, []byte("ext\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(shared, filepath.Join(root, ".skill-sources")); err != nil {
+		t.Fatal(err)
+	}
+	manifest := strings.Replace(cliManifest, "skill_sets = [\"core\"]", "skill_sets = [\"core\", \"ext\"]", 1)
+	manifest = strings.Replace(manifest, "review = [\"review\"]", "review = [\"review\"]\next = { source = \"ext\", include = [\"*\"] }", 1)
+	manifest += "\n[skill_sources.ext]\nrepo = \"github:example/ext\"\n"
+	if err := os.WriteFile(filepath.Join(root, "botfiles.toml"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	if _, _, err := runCLI(t, "install", "--source", root, "--harnesses", "poo",
+		"--link", "--target", home,
+		"--state-file", filepath.Join(t.TempDir(), "state.json")); err != nil {
+		t.Fatalf("install with symlinked base dir: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(home, ".agents", "skills", "ext", "SKILL.md"))
+	if err != nil || string(data) != "ext\n" {
+		t.Fatalf("linked ext skill = %q, %v", string(data), err)
 	}
 }

@@ -229,7 +229,7 @@ func checkTarget(home string, r *Resolved, add func(string, string, string, ...a
 			continue
 		}
 		orphans := []string{}
-		managedRoots := managedSkillRoots(r.Manifest.root)
+		managedRoots := r.Manifest.managedSkillRoots()
 		for _, entry := range entries {
 			if keep[entry.Name()] || entry.Type()&os.ModeSymlink == 0 {
 				continue

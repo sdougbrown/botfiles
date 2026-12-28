@@ -111,7 +111,7 @@ state file.
 |---|---|
 | `--source DIR` | botfiles directory (default: saved state, else `~/.botfiles`) |
 | `--state-file FILE` | State file (default: `$XDG_STATE_HOME/botfiles/state.json`) |
-| `--dry-run` | Report clone/update actions without modifying `.skill-sources/` |
+| `--dry-run` | Report clone/update/link actions without modifying `.skill-sources/` |
 | `--quiet` | Suppress per-source output |
 
 ### `self-update`
@@ -174,6 +174,7 @@ dirs  = { "rules" = ".agents/rules" }
 repo = "github:umpire-tools/umpire-skills"    # or any git URL
 ref = "main"                                  # branch, tag, or commit SHA
 subdir = "skills"                             # default "skills" ("." for repo root)
+local = "~/Code/umpire-skills"                # optional local checkout to link
 
 [skill_sets]
 review = ["review", "blast-radius"]           # inline list
@@ -218,7 +219,7 @@ post_install = ["hooks/register-mcp.sh"]
 | Table | Fields |
 |---|---|
 | `[tools]` | `name = "version"` |
-| `[skill_sources.<name>]` | `repo`, `ref`, `subdir` (default `"skills"`) |
+| `[skill_sources.<name>]` | `repo`, `ref`, `subdir` (default `"skills"`), `local` (optional absolute or `~/` checkout path) |
 | `[shared]` | `skills_dir`, `skill_sets`, `files`, `dirs`, `compose` |
 | `[harnesses.<name>]` | `tools`, `skills_dir`, `skill_sets`, `files`, `dirs`, `compose` |
 | `[variants.<name>]` | `tools`, `skill_sets_add`, `files`, `dirs`, `compose` |
@@ -275,19 +276,29 @@ is not installed. Copy mode ignores the gate, so a disposable profile gets
 exactly the harnesses it names.
 
 Inside each managed `skills_dir`, link mode prunes symlinks that point back into
-`<source>/skills/` or `<source>/.skill-sources/` and are no longer selected. It
-never removes regular files, real directories, or symlinks pointing elsewhere.
+`<source>/skills/`, `<source>/.skill-sources/`, or a declared local checkout's
+skills directory and are no longer selected. It never removes regular files,
+real directories, or symlinks pointing elsewhere.
 
 ### External skill sources
 
 `[skill_sources.<name>]` declares an external git repository that supplies skill
 directories. `botfiles fetch` clones or updates each repository under
 `<source>/.skill-sources/<name>` (which should be gitignored in your botfiles
-repo), keeping `install`, `check`, and copy mode completely offline. On a
-machine where you already have a local checkout of that repo, symlink
-`<source>/.skill-sources/<name>` to your checkout: `botfiles fetch` skips
-symlinks, `install --link` stays live against your edits, and `install --copy`
-copies the skills with containment checked against that checkout's root.
+repo), keeping `install`, `check`, and copy mode completely offline.
+
+Set `local = "~/Code/<repo>"` on a source to use an existing checkout: when
+that path exists, `botfiles fetch` and `botfiles install --link` create the
+`<source>/.skill-sources/<name>` symlink instead of cloning, `install --link`
+stays live against your edits, and `install --copy` copies the skills with
+containment checked against that checkout's root. A missing `local` path falls
+back to the fetched clone. An existing entry at `.skill-sources/<name>` wins,
+except that a dangling symlink to a missing declared `local` path is replaced
+by a clone; a manual symlink elsewhere still fails closed as broken. Resolution
+also uses an existing `local` checkout directly when the symlink has not been
+created yet, so `--dry-run` and `check` stay offline. While linked, skills
+follow the checkout's working tree, so `ref` applies only to fetched clones. A
+non-git `local` path or a missing `subdir` fails closed.
 
 External sources are opt-in: a skill set without `source` reads local `skills/`
 only. Scope a table-form skill set with `source = "<name>"` (for example
