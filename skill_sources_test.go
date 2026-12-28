@@ -1221,3 +1221,156 @@ skill_sets = ["core", "umpire"]
 		t.Errorf("manual symlink outside source subdir was pruned: %v", err)
 	}
 }
+
+func TestSkillSourcesSymlinkedBaseDirWithoutLocal(t *testing.T) {
+	shared := newTree(t, map[string]string{
+		".skill-sources/ext/skills/ext/SKILL.md": "ext\n",
+	})
+	root := newTree(t, map[string]string{
+		"skills/core/SKILL.md": "core\n",
+	})
+	if err := os.Symlink(filepath.Join(shared, SkillSourcesDir), filepath.Join(root, SkillSourcesDir)); err != nil {
+		t.Fatal(err)
+	}
+	m := writeManifest(t, root, `
+version = 1
+
+[skill_sources.ext]
+repo = "github:example/ext"
+
+[skill_sets]
+ext = { source = "ext", include = ["*"] }
+
+[shared]
+skills_dir = ".agents/skills"
+skill_sets = ["ext"]
+`)
+	res, err := m.Resolve(Select{})
+	if err != nil {
+		t.Fatalf("Resolve with symlinked base: %v", err)
+	}
+	linked, err := m.LinkLocalSkillSources(res.SkillSources...)
+	if err != nil || len(linked) != 0 {
+		t.Fatalf("LinkLocalSkillSources = %v, %v; want none", linked, err)
+	}
+	home := t.TempDir()
+	if _, err := res.Apply(home, ModeLink, ApplyOptions{}); err != nil {
+		t.Fatalf("Apply link: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(home, ".agents", "skills", "ext", "SKILL.md")); err != nil || string(data) != "ext\n" {
+		t.Fatalf("linked ext skill = %q, %v", string(data), err)
+	}
+}
+
+func TestSkillSourcesEscapingLocalSubdirNotManagedRoot(t *testing.T) {
+	shared := newTree(t, map[string]string{"shared/SKILL.md": "escaped\n"})
+	devRepo := t.TempDir()
+	mustGit(t, devRepo, "init", "-b", "main")
+	mustGit(t, devRepo, "config", "user.email", "test@example.com")
+	mustGit(t, devRepo, "config", "user.name", "Test")
+	writeFiles(t, devRepo, map[string]string{"README.md": "repo\n"})
+	mustGit(t, devRepo, "add", ".")
+	mustGit(t, devRepo, "commit", "-m", "initial")
+	if err := os.Symlink(shared, filepath.Join(devRepo, "skills")); err != nil {
+		t.Fatal(err)
+	}
+	root := newTree(t, map[string]string{"skills/core/SKILL.md": "core\n"})
+	m := writeManifest(t, root, `
+version = 1
+
+[skill_sources.ext]
+repo = "github:example/ext"
+local = "`+filepath.ToSlash(devRepo)+`"
+
+[skill_sets]
+core = ["core"]
+ext = { source = "ext", include = ["*"] }
+
+[shared]
+skills_dir = ".agents/skills"
+skill_sets = ["core", "ext"]
+`)
+	res, err := m.Resolve(Select{SkillSetsOverride: []string{"core"}})
+	if err != nil {
+		t.Fatalf("Resolve core: %v", err)
+	}
+	home := t.TempDir()
+	skillsDir := filepath.Join(home, ".agents", "skills")
+	if err := os.MkdirAll(skillsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(shared, "shared"), filepath.Join(skillsDir, "manual")); err != nil {
+		t.Fatal(err)
+	}
+	out, err := res.Apply(home, ModeLink, ApplyOptions{})
+	if err != nil {
+		t.Fatalf("Apply link: %v", err)
+	}
+	if len(out.Pruned) != 0 {
+		t.Fatalf("pruned = %v, want none", out.Pruned)
+	}
+	if _, err := os.Lstat(filepath.Join(skillsDir, "manual")); err != nil {
+		t.Fatalf("manual symlink into escaped subdir target was removed: %v", err)
+	}
+}
+
+func TestSkillSourcesStaleLocalLinkReplacedByClone(t *testing.T) {
+	upstream, _ := initGitSkillRepo(t, map[string]string{
+		"skills/ext/SKILL.md": "from-upstream\n",
+	})
+	devRepo, _ := initGitSkillRepo(t, map[string]string{
+		"skills/ext/SKILL.md": "from-local\n",
+	})
+	root := newTree(t, map[string]string{})
+	m := writeManifest(t, root, `
+version = 1
+
+[skill_sources.ext]
+repo = "`+filepath.ToSlash(upstream)+`"
+local = "`+filepath.ToSlash(devRepo)+`"
+
+[skill_sets]
+ext = { source = "ext", include = ["*"] }
+
+[shared]
+skills_dir = ".agents/skills"
+skill_sets = ["ext"]
+`)
+	fres, err := m.Fetch(FetchOptions{})
+	if err != nil {
+		t.Fatalf("Fetch with local: %v", err)
+	}
+	if len(fres.Linked) != 1 || fres.Linked[0] != "ext" {
+		t.Fatalf("Fetch result = %+v, want Linked [ext]", fres)
+	}
+	dest := filepath.Join(root, SkillSourcesDir, "ext")
+	if data, err := os.ReadFile(filepath.Join(dest, "skills", "ext", "SKILL.md")); err != nil || string(data) != "from-local\n" {
+		t.Fatalf("linked skill = %q, %v", string(data), err)
+	}
+	if err := os.RemoveAll(devRepo); err != nil {
+		t.Fatal(err)
+	}
+	dres, err := m.Fetch(FetchOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("Fetch dry run after local removal: %v", err)
+	}
+	if len(dres.Cloned) != 1 || dres.Cloned[0] != "ext" {
+		t.Fatalf("dry-run after removal = %+v, want Cloned [ext]", dres)
+	}
+	if info, err := os.Lstat(dest); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("dry run changed stale symlink: %v", err)
+	}
+	fres2, err := m.Fetch(FetchOptions{})
+	if err != nil {
+		t.Fatalf("Fetch after local removal: %v", err)
+	}
+	if len(fres2.Cloned) != 1 || fres2.Cloned[0] != "ext" {
+		t.Fatalf("Fetch after removal = %+v, want Cloned [ext]", fres2)
+	}
+	if info, err := os.Lstat(dest); err != nil || info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("dest is not a cloned directory: %v, %v", info, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dest, "skills", "ext", "SKILL.md")); err != nil || string(data) != "from-upstream\n" {
+		t.Fatalf("cloned skill = %q, %v", string(data), err)
+	}
+}

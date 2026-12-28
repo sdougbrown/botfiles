@@ -527,13 +527,24 @@ func (m *Manifest) managedSkillRoots() []string {
 		if src == nil || src.Local == "" {
 			continue
 		}
-		p, err := src.expandedLocal()
+		p, ok, err := m.localSkillCheckout(name)
+		if err != nil || !ok {
+			continue
+		}
+		subdir := src.EffectiveSubdir()
+		skillsRoot := filepath.Join(p, filepath.FromSlash(subdir))
+		roots = append(roots, skillsRoot)
+		realRepo, err := filepath.EvalSymlinks(p)
 		if err != nil {
 			continue
 		}
-		skillsRoot := filepath.Join(p, filepath.FromSlash(src.EffectiveSubdir()))
-		roots = append(roots, skillsRoot)
-		if real, err := filepath.EvalSymlinks(skillsRoot); err == nil && real != skillsRoot {
+		if subdir == "." {
+			if realRepo != skillsRoot {
+				roots = append(roots, realRepo)
+			}
+			continue
+		}
+		if real, err := skillSubdirRealPath(realRepo, subdir, filepath.ToSlash(p)); err == nil && real != skillsRoot {
 			roots = append(roots, real)
 		}
 	}

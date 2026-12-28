@@ -276,8 +276,9 @@ is not installed. Copy mode ignores the gate, so a disposable profile gets
 exactly the harnesses it names.
 
 Inside each managed `skills_dir`, link mode prunes symlinks that point back into
-`<source>/skills/` or `<source>/.skill-sources/` and are no longer selected. It
-never removes regular files, real directories, or symlinks pointing elsewhere.
+`<source>/skills/`, `<source>/.skill-sources/`, or a declared local checkout's
+skills directory and are no longer selected. It never removes regular files,
+real directories, or symlinks pointing elsewhere.
 
 ### External skill sources
 

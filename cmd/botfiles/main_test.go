@@ -530,3 +530,34 @@ func TestCLIInstallAutoLinksLocalSkillSource(t *testing.T) {
 		t.Fatalf("linked ext skill = %q, %v", string(data), err)
 	}
 }
+
+func TestCLIInstallLinkAllowsSymlinkedBaseDirWithoutLocal(t *testing.T) {
+	root := cliFixture(t)
+	shared := t.TempDir()
+	skillFile := filepath.Join(shared, "ext", "skills", "ext", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(skillFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(skillFile, []byte("ext\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(shared, filepath.Join(root, ".skill-sources")); err != nil {
+		t.Fatal(err)
+	}
+	manifest := strings.Replace(cliManifest, "skill_sets = [\"core\"]", "skill_sets = [\"core\", \"ext\"]", 1)
+	manifest = strings.Replace(manifest, "review = [\"review\"]", "review = [\"review\"]\next = { source = \"ext\", include = [\"*\"] }", 1)
+	manifest += "\n[skill_sources.ext]\nrepo = \"github:example/ext\"\n"
+	if err := os.WriteFile(filepath.Join(root, "botfiles.toml"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	if _, _, err := runCLI(t, "install", "--source", root, "--harnesses", "poo",
+		"--link", "--target", home,
+		"--state-file", filepath.Join(t.TempDir(), "state.json")); err != nil {
+		t.Fatalf("install with symlinked base dir: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(home, ".agents", "skills", "ext", "SKILL.md"))
+	if err != nil || string(data) != "ext\n" {
+		t.Fatalf("linked ext skill = %q, %v", string(data), err)
+	}
+}

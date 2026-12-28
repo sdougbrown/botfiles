@@ -81,6 +81,23 @@ func (m *Manifest) Fetch(opts FetchOptions) (*FetchResult, error) {
 		dest := filepath.Join(baseDir, name)
 
 		info, err := os.Lstat(dest)
+		if err == nil && info.Mode()&os.ModeSymlink != 0 {
+			if _, serr := os.Stat(dest); serr != nil && src.Local != "" {
+				if localPath, lerr := src.expandedLocal(); lerr == nil && localPath != "" {
+					if target, rerr := os.Readlink(dest); rerr == nil && filepath.Clean(target) == localPath {
+						if opts.DryRun {
+							res.Cloned = append(res.Cloned, name)
+							res.logf(opts, "would replace stale local link %s (%s)", name, formatSourceRef(url, src.Ref))
+							continue
+						}
+						if rmErr := os.Remove(dest); rmErr != nil {
+							return nil, fmt.Errorf("skill_sources.%s: remove stale local link %s: %w", name, dest, rmErr)
+						}
+						info, err = os.Lstat(dest)
+					}
+				}
+			}
+		}
 		switch {
 		case err == nil && info.Mode()&os.ModeSymlink != 0:
 			target, rerr := os.Readlink(dest)
@@ -191,9 +208,6 @@ func (m *Manifest) LinkLocalSkillSources(sources ...string) ([]string, error) {
 	}
 	if len(names) == 0 {
 		return []string{}, nil
-	}
-	if err := m.ensureSkillSourcesBaseDir(); err != nil {
-		return nil, err
 	}
 	linked := []string{}
 	for _, name := range names {
@@ -330,6 +344,9 @@ func (m *Manifest) linkLocalSkillSource(name string, dryRun bool, logf func(stri
 			logf("would link %s (local -> %s)", name, localPath)
 		}
 		return true, nil
+	}
+	if err := m.ensureSkillSourcesBaseDir(); err != nil {
+		return false, err
 	}
 	baseDir := filepath.Join(m.root, SkillSourcesDir)
 	if err := os.MkdirAll(baseDir, 0o755); err != nil {
