@@ -1103,6 +1103,52 @@ local = "`+filepath.ToSlash(devRepo)+`"
 	if err != nil || len(linked) != 0 {
 		t.Fatalf("second LinkLocalSkillSources = %v, %v; want none", linked, err)
 	}
+
+	// RemoveSkillSourceLinks only removes links pointing at the declared local
+	// checkout; real entries and links elsewhere stay.
+	rootRemove := newTree(t, map[string]string{})
+	mRemove := writeManifest(t, rootRemove, `
+version = 1
+
+[skill_sources.ext]
+repo = "github:example/ext"
+local = "`+filepath.ToSlash(devRepo)+`"
+`)
+	realDir := filepath.Join(rootRemove, SkillSourcesDir, "ext")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := mRemove.RemoveSkillSourceLinks("ext"); err != nil {
+		t.Fatalf("RemoveSkillSourceLinks real dir: %v", err)
+	}
+	if info, err := os.Lstat(realDir); err != nil || !info.IsDir() {
+		t.Fatalf("real dir removed: %v", err)
+	}
+	if err := os.Remove(realDir); err != nil {
+		t.Fatal(err)
+	}
+	otherTarget := t.TempDir()
+	if err := os.Symlink(otherTarget, realDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := mRemove.RemoveSkillSourceLinks("ext"); err != nil {
+		t.Fatalf("RemoveSkillSourceLinks other link: %v", err)
+	}
+	if target, err := os.Readlink(realDir); err != nil || filepath.Clean(target) != filepath.Clean(otherTarget) {
+		t.Fatalf("other symlink removed or changed: %q, %v", target, err)
+	}
+	if err := os.Remove(realDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(devRepo, realDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := mRemove.RemoveSkillSourceLinks("ext"); err != nil {
+		t.Fatalf("RemoveSkillSourceLinks local link: %v", err)
+	}
+	if _, err := os.Lstat(realDir); !os.IsNotExist(err) {
+		t.Fatalf("local symlink not removed: %v", err)
+	}
 }
 
 func TestSkillSourcesLocalFallbackPruneAndManualLinkKept(t *testing.T) {

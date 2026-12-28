@@ -71,15 +71,8 @@ func (m *Manifest) Fetch(opts FetchOptions) (*FetchResult, error) {
 	}
 
 	baseDir := filepath.Join(m.root, SkillSourcesDir)
-	if info, lerr := os.Lstat(baseDir); lerr == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("botfiles: %s is a symlink; requires a real directory", baseDir)
-		}
-		if !info.IsDir() {
-			return nil, fmt.Errorf("botfiles: %s exists and is not a directory", baseDir)
-		}
-	} else if !errors.Is(lerr, os.ErrNotExist) {
-		return nil, fmt.Errorf("botfiles: stat %s: %w", baseDir, lerr)
+	if err := m.ensureSkillSourcesBaseDir(); err != nil {
+		return nil, err
 	}
 
 	for _, name := range names {
@@ -196,13 +189,17 @@ func (m *Manifest) LinkLocalSkillSources(sources ...string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(names) == 0 {
+		return []string{}, nil
+	}
+	if err := m.ensureSkillSourcesBaseDir(); err != nil {
+		return nil, err
+	}
 	linked := []string{}
 	for _, name := range names {
 		ok, err := m.linkLocalSkillSource(name, false, nil)
 		if err != nil {
-			for _, created := range linked {
-				_ = os.Remove(filepath.Join(m.root, SkillSourcesDir, created))
-			}
+			_ = m.RemoveSkillSourceLinks(linked...)
 			return nil, err
 		}
 		if ok {
@@ -211,6 +208,67 @@ func (m *Manifest) LinkLocalSkillSources(sources ...string) ([]string, error) {
 	}
 	sort.Strings(linked)
 	return linked, nil
+}
+
+// RemoveSkillSourceLinks removes <root>/.skill-sources/<name> symlinks that
+// point at the source's declared Local checkout. Real entries and links to other
+// paths are left alone.
+func (m *Manifest) RemoveSkillSourceLinks(names ...string) error {
+	if m == nil || m.dir == "" {
+		return errors.New("botfiles: manifest has no directory; load it with Load to remove skill source links")
+	}
+	for _, name := range names {
+		src, ok := m.SkillSources[name]
+		if !ok {
+			return fmt.Errorf("botfiles: unknown skill source %q (declared: %s)", name, strings.Join(m.SkillSourceNames(), ", "))
+		}
+		if src == nil || src.Local == "" {
+			continue
+		}
+		localPath, err := src.expandedLocal()
+		if err != nil {
+			return fmt.Errorf("skill_sources.%s: %w", name, err)
+		}
+		dest := filepath.Join(m.root, SkillSourcesDir, name)
+		info, err := os.Lstat(dest)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("skill_sources.%s: stat %s: %w", name, dest, err)
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			continue
+		}
+		target, err := os.Readlink(dest)
+		if err != nil {
+			return fmt.Errorf("skill_sources.%s: read symlink %s: %w", name, dest, err)
+		}
+		if filepath.Clean(target) != localPath {
+			continue
+		}
+		if err := os.Remove(dest); err != nil {
+			return fmt.Errorf("skill_sources.%s: remove %s: %w", name, dest, err)
+		}
+	}
+	return nil
+}
+
+// ensureSkillSourcesBaseDir rejects a .skill-sources entry that cannot hold
+// real source links. It does not create the directory.
+func (m *Manifest) ensureSkillSourcesBaseDir() error {
+	baseDir := filepath.Join(m.root, SkillSourcesDir)
+	if info, err := os.Lstat(baseDir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("botfiles: %s is a symlink; requires a real directory", baseDir)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("botfiles: %s exists and is not a directory", baseDir)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("botfiles: stat %s: %w", baseDir, err)
+	}
+	return nil
 }
 
 // localSkillCheckout reports whether a declared Local checkout exists and is a
@@ -274,16 +332,6 @@ func (m *Manifest) linkLocalSkillSource(name string, dryRun bool, logf func(stri
 		return true, nil
 	}
 	baseDir := filepath.Join(m.root, SkillSourcesDir)
-	if info, err := os.Lstat(baseDir); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return false, fmt.Errorf("botfiles: %s is a symlink; requires a real directory", baseDir)
-		}
-		if !info.IsDir() {
-			return false, fmt.Errorf("botfiles: %s exists and is not a directory", baseDir)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return false, fmt.Errorf("botfiles: stat %s: %w", baseDir, err)
-	}
 	if err := os.MkdirAll(baseDir, 0o755); err != nil {
 		return false, fmt.Errorf("skill_sources.%s: create %s: %w", name, baseDir, err)
 	}

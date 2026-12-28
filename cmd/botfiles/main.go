@@ -255,8 +255,8 @@ func runInstall(args []string, stdout, stderr io.Writer) error {
 			}
 			resolved, err = m.Resolve(sel)
 			if err != nil {
-				for _, name := range linked {
-					_ = os.Remove(filepath.Join(m.Root(), botfiles.SkillSourcesDir, name))
+				if rerr := m.RemoveSkillSourceLinks(linked...); rerr != nil {
+					return fmt.Errorf("install: %w (rollback: %v)", err, rerr)
 				}
 				return fmt.Errorf("install: %w", err)
 			}
